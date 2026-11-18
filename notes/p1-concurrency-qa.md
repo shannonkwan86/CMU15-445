@@ -321,27 +321,123 @@ T2 在 ① 进来时 `page_table_` **命中** B → 看到 `is_loading_` → 在
 
 ### Q3. `Drop()` 里先 `unlock_shared()` 再拿 `bpm_latch_`
 
-**我的回答**
+**讲解（未答，直接讲）**
 
-`⏳ 待回答`
+代码里现在的顺序（`page_guard.cpp:159-165`）：
 
-> 要求：
-> ① 如果反过来（先拿 `bpm_latch_` 再放页锁），构造**具体死锁序列**：哪两个线程、各持什么、各等什么。
-> ② 如果只是「先拿 `bpm_latch_`、放掉、再 unlock 页锁」这种**不嵌套**的顺序，还安全吗？为什么？
+```cpp
+frame_->rwlatch_.unlock_shared();      // ① 先放页锁
+{
+  std::scoped_lock lock(*bpm_latch_);  // ② 再拿 bpm_latch_
+  frame_->pin_count_--;
+  if (frame_->pin_count_ == 0) replacer_->SetEvictable(...);
+}
+```
+
+两步是**先后**，不是**嵌套**。这是整段代码里最容易被误读的地方。
+
+#### ① 反过来会不会死锁？
+
+先说清楚：**「先拿 `bpm_latch_` 再 `unlock_shared()`」本身不会死锁**——`unlock` 不阻塞，永远不用等它。
+
+真正会死锁的是**「持 `bpm_latch_` 去等页锁」**，即把 `CheckedReadPage` 写成「`FetchFrame` 没放锁就拿页锁」：
+
+```
+线程 A：CheckedReadPage(x)
+        持有 bpm_latch_
+        等待 ──> frame_x.rwlatch_
+
+线程 B：已持有 frame_x.rwlatch_（WritePageGuard 还活着）
+        调 bpm->FlushPage(x)          // cpp:520
+          └─ 持有 frame_x.rwlatch_
+             等待 ──> bpm_latch_      // 要查页表 / pin / 清脏标记
+```
+
+**A 等 B 的页锁，B 等 A 的 `bpm_latch_`** —— 闭环。这就是 `FetchFrame` 必须在返回前放掉 `bpm_latch_`（`cpp:222-224`）的原因。
+
+> 判断方法：问的不是「谁先谁后」，而是**「持锁时有没有可能进入等待」**。`unlock` 不等待，`lock` 才等待。
+
+#### ② 不嵌套（先拿 bpm_latch_、放掉、再 unlock 页锁）就安全吗？
+
+**不安全，而且更阴。** 这种写法不死锁，但会打破 P1 的支点不变量：
+
+> **`pin_count_ == 0` ⟹ 没有任何人持有这个 frame 的页锁**
+
+灾难链：
+
+1. `pin` 归零 → 帧进入可淘汰集合；
+2. 另一个线程 `Evict()` 选中它 → 写回 → `page_table_.erase` → 交给新页 Y（`LOADING`）；
+3. Y 的读者拿到同一个 frame，`rwlatch_.lock_shared()` **加锁成功**（因为你已经放了）；
+4. 你执行最后那行 `unlock_shared()` —— **解掉了别人刚加的锁**。
+
+第 4 步致命：`shared_mutex` 进入「Y 的读者以为持有读锁、实际没有」的状态，接下来一个写者能直接拿到写锁和读者并发改 `data_`。数据竞争 + 逻辑错乱，**极难复现**。
+
+正确顺序不是随便挑的：
+
+```
+先释放「访问权」（页锁）  →  再释放「占用权」（pin）
+```
+
+| 错误写法 | 后果 |
+|---|---|
+| 持 `bpm_latch_` **等**页锁 | **死锁**（循环等待）—— 显性，容易发现 |
+| 页锁未放就把 pin 归零 | **不死锁，但破坏 `pin==0 ⟹ 无页锁`，unlock 别人的锁** —— 隐性，最难查 |
+
+#### 到 P2 的桥梁
+
+P2 latch crabbing 是同一问题的升级版：一个线程要同时持有多把页锁（父 → 子）。「释放顺序」的规则变成：
+
+- **悲观 crabbing**：拿到子锁之后才放父锁（`父 → 子` 嵌套，必须按 page id 全序或树的方向）
+- **乐观 crabbing**：不加锁走到叶子，加锁后**重新验证**（与 P1 的「醒来重查」同构）
 
 ---
 
 ### Q4. 淘汰 victim 时不拿 `rwlatch_` 为什么安全？
 
-`GetUsableFrame()`（`buffer_pool_manager.cpp:107`）淘汰 victim 时直接 `FlushFrameLocked` 写回，没有拿 victim 的 `rwlatch_`。
+两处都是「把页写回磁盘」，但一处不拿页锁，一处必须拿。
+
+**第一处：淘汰帧**（`AcquireUsableFrame`，`cpp:143-155`）
+
+```cpp
+frame->state_ = FrameState::FLUSHING;
+const bool need_flush = frame->is_dirty_;
+lock.unlock();
+if (need_flush) {
+  ...把 frame->GetDataMut() 写到磁盘...     // ← 没拿 frame->rwlatch_
+}
+```
+
+**第二处：`FlushPage`**（`cpp:520`）
+
+```cpp
+std::scoped_lock page_lock(frame->rwlatch_);   // ← 必须先拿页写锁
+...再把数据写到磁盘...
+```
 
 **我的回答**
 
-`⏳ 待回答`
+> 就是一些时候可以靠 pin 保证安全，就不需要上锁了。
 
-> 要求：
-> ① 为什么不拿也安全？依赖哪条不变量？
-> ② 那 `FlushPage()`（`:427`）为什么**必须**拿页写锁？两处差别在哪？
+**纠错** `✅ 抓住本质`
+
+答案不在代码里，在这条不变量上：
+
+> **`pin_count_ == 0` ⟹ 没有任何人持有这个 frame 的页锁**
+
+| 场景 | pin 状态 | 能不能确定没人在改 | 要不要页锁 |
+|---|---|---|---|
+| 淘汰帧 | `Evict()` 只返回 `pin == 0` 的帧 | ✅ 没有任何 guard 存在 | **不需要**（拿了也是白拿） |
+| `FlushPage` | 页可能正被多人 pin 着 | ❌ pin 只保证「不被回收」，不保证「不被改」 | **必须** |
+
+一句话：**差别在于「能不能确定没人在用」**。淘汰时 `pin == 0` 本身就是这个保证；`FlushPage` 没有这个保证，只能靠页锁。
+
+#### Q3 与 Q4 的关系
+
+| | 靠什么保证安全 |
+|---|---|
+| Q3 `Drop()` 顺序 | `pin==0 ⟹ 无页锁`（必须先放页锁再减 pin，否则这条被破坏） |
+| Q4 淘汰不拿锁 | 同上，`pin==0` 让你可以直接写 |
+| Q4 `FlushPage` 必须拿锁 | `pin>0` 说明可能有人在改 |
 
 ---
 
@@ -359,5 +455,5 @@ T2 在 ① 进来时 `page_table_` **命中** B → 看到 `is_loading_` → 在
 | 锁外 I/O 需要的新状态 | ✅ Q1-b″/Q1-b‴：提前建映射 + loading 状态 + 睡等 + 醒来重查 |
 | 「一页只有一份权威副本」不变量 | ⚠️ 经比喻讲解后理解（首次作答认为「只是 Read 就没事」） |
 | `pin_count_` vs `rwlatch_` 分工 | ⏳ Q2 |
-| `Drop()` 加锁顺序与死锁链条 | ⏳ Q3 |
-| `GetUsableFrame` vs `FlushPage` 的锁差异 | ⏳ Q4 |
+| `Drop()` 加锁顺序与死锁链条 | ✅ 已讲解（Q3）：死锁链条 + pin/页锁释放顺序不变量 |
+| `GetUsableFrame` vs `FlushPage` 的锁差异 | ✅ 已讲解（Q4）：靠 `pin==0` 判定「没人在用」 |

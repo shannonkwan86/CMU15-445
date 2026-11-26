@@ -21,11 +21,11 @@ auto Watermark::AddTxn(timestamp_t read_ts) -> void {
     throw Exception("read ts < commit ts");
   }
 
-  // TODO(P4): implement me!
+  // TODO(P4): 实现此处逻辑！
 }
 
 auto Watermark::RemoveTxn(timestamp_t read_ts) -> void {
-  // TODO(P4): implement me!
+  // TODO(P4): 实现此处逻辑！
 }
 
 }  // namespace bustub

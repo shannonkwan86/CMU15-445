@@ -62,20 +62,17 @@ auto GenerateUpdatedUndoLog(const Schema *schema, const Tuple *base_tuple, const
 void TxnMgrDbg(const std::string &info, TransactionManager *txn_mgr, const TableInfo *table_info,
                TableHeap *table_heap);
 
-// TODO(P4): Add new functions as needed... You are likely need to define some more functions.
+// TODO(P4): 按需新增辅助函数……你很可能需要自己再定义一些函数。
 //
-// To give you a sense of what can be shared across executors / transaction manager, here are the
-// list of helper function names that we defined in the reference solution. You should come up with
-// your own when you go through the process.
+// 为了帮你了解哪些逻辑可以在各 Executor 与 TransactionManager 之间复用，下面列出参考实现中定义过的辅助函数名。
+// 推进实现的过程中你可以按自己的设计来组织：
 // * WalkUndoLogs
 // * Modify
 // * IsWriteWriteConflict
 // * GenerateNullTupleForSchema
 // * GetUndoLogSchema
 //
-// We do not provide the signatures for these functions because it depends on the your implementation
-// of other parts of the system. You do not need to define the same set of helper functions in
-// your implementation. Please add your own ones as necessary so that you do not need to write
-// the same code everywhere.
+// 这里没有给出这些函数的签名，因为它们取决于你对系统其余部分的实现方式。你不需要照搬同一套辅助函数，
+// 请按需抽象自己的公共函数，避免在各处重复编写相同代码。
 
 }  // namespace bustub

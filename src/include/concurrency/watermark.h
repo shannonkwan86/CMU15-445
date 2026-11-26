@@ -20,7 +20,7 @@
 namespace bustub {
 
 /**
- * @brief tracks all the read timestamps.
+ * @brief 追踪所有事务的 read timestamp（读时间戳）。
  *
  */
 class Watermark {
@@ -31,8 +31,7 @@ class Watermark {
 
   auto RemoveTxn(timestamp_t read_ts) -> void;
 
-  /** The caller should update commit ts before removing the txn from the watermark so that we can track watermark
-   * correctly. */
+  /** 调用方应先更新 commit_ts，再从 watermark 中移除该事务，以确保 watermark 追踪正确。 */
   auto UpdateCommitTs(timestamp_t commit_ts) { commit_ts_ = commit_ts; }
 
   auto GetWatermark() -> timestamp_t {

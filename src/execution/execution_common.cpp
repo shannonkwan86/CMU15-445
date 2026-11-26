@@ -71,15 +71,14 @@ auto GenerateSortKey(const Tuple &tuple, const std::vector<OrderBy> &order_bys, 
  */
 
 /**
- * @brief Reconstruct a tuple by applying the provided undo logs from the base tuple. All logs in the undo_logs are
- * applied regardless of the timestamp
+ * @brief 从 base_tuple 出发，依次应用给定的 undo_logs 重建历史版本的 Tuple。
+ * 无论时间戳如何，undo_logs 中的所有日志都会被依次应用。
  *
- * @param schema The schema of the base tuple and the returned tuple.
- * @param base_tuple The base tuple to start the reconstruction from.
- * @param base_meta The metadata of the base tuple.
- * @param undo_logs The list of undo logs to apply during the reconstruction, the front is applied first.
- * @return An optional tuple that represents the reconstructed tuple. If the tuple is deleted as the result, returns
- * std::nullopt.
+ * @param schema base_tuple 及返回 Tuple 的 Schema。
+ * @param base_tuple 作为重建起点的基础 Tuple。
+ * @param base_meta base_tuple 的元数据（TupleMeta）。
+ * @param undo_logs 重建过程中需要应用的 UndoLog 列表，队首（front）最先应用。
+ * @return 重建后的可选 Tuple；如果最终结果为已删除状态，返回 std::nullopt。
  */
 auto ReconstructTuple(const Schema *schema, const Tuple &base_tuple, const TupleMeta &base_meta,
                       const std::vector<UndoLog> &undo_logs) -> std::optional<Tuple> {
@@ -87,16 +86,15 @@ auto ReconstructTuple(const Schema *schema, const Tuple &base_tuple, const Tuple
 }
 
 /**
- * @brief Collects the undo logs sufficient to reconstruct the tuple w.r.t. the txn.
+ * @brief 收集足以按当前事务视角重建 Tuple 的 UndoLog 序列。
  *
- * @param rid The RID of the tuple.
- * @param base_meta The metadata of the base tuple.
- * @param base_tuple The base tuple.
- * @param undo_link The undo link to the latest undo log.
- * @param txn The transaction.
- * @param txn_mgr The transaction manager.
- * @return An optional vector of undo logs to pass to ReconstructTuple(). std::nullopt if the tuple did not exist at the
- * time.
+ * @param rid 该 Tuple 的 RID。
+ * @param base_meta base_tuple 的元数据（TupleMeta）。
+ * @param base_tuple 基础 Tuple。
+ * @param undo_link 指向最新一条 UndoLog 的链接。
+ * @param txn 当前事务。
+ * @param txn_mgr 事务管理器（TransactionManager）。
+ * @return 传给 ReconstructTuple() 的可选 UndoLog 列表；如果该 Tuple 在该时间点尚不存在，返回 std::nullopt。
  */
 auto CollectUndoLogs(RID rid, const TupleMeta &base_meta, const Tuple &base_tuple, std::optional<UndoLink> undo_link,
                      Transaction *txn, TransactionManager *txn_mgr) -> std::optional<std::vector<UndoLog>> {
@@ -104,15 +102,14 @@ auto CollectUndoLogs(RID rid, const TupleMeta &base_meta, const Tuple &base_tupl
 }
 
 /**
- * @brief Generates a new undo log as the transaction tries to modify this tuple at the first time.
+ * @brief 当事务首次尝试修改某条 Tuple 时，生成一条新的 UndoLog。
  *
- * @param schema The schema of the table.
- * @param base_tuple The base tuple before the update, the one retrieved from the table heap. nullptr if the tuple is
- * deleted.
- * @param target_tuple The target tuple after the update. nullptr if this is a deletion.
- * @param ts The timestamp of the base tuple.
- * @param prev_version The undo link to the latest undo log of this tuple.
- * @return The generated undo log.
+ * @param schema 表的 Schema。
+ * @param base_tuple 更新前从 TableHeap 读取的基础 Tuple；如果原 Tuple 处于删除状态，则为 nullptr。
+ * @param target_tuple 更新后的目标 Tuple；如果本次操作是删除，则为 nullptr。
+ * @param ts 原 base_tuple 的时间戳。
+ * @param prev_version 指向该 Tuple 原先最新一条 UndoLog 的链接。
+ * @return 生成的新 UndoLog。
  */
 auto GenerateNewUndoLog(const Schema *schema, const Tuple *base_tuple, const Tuple *target_tuple, timestamp_t ts,
                         UndoLink prev_version) -> UndoLog {
@@ -120,14 +117,13 @@ auto GenerateNewUndoLog(const Schema *schema, const Tuple *base_tuple, const Tup
 }
 
 /**
- * @brief Generate the updated undo log to replace the old one, whereas the tuple is already modified by this txn once.
+ * @brief 当该 Tuple 已被当前事务修改过一次时，生成更新后的 UndoLog 以替换原有那条。
  *
- * @param schema The schema of the table.
- * @param base_tuple The base tuple before the update, the one retrieved from the table heap. nullptr if the tuple is
- * deleted.
- * @param target_tuple The target tuple after the update. nullptr if this is a deletion.
- * @param log The original undo log.
- * @return The updated undo log.
+ * @param schema 表的 Schema。
+ * @param base_tuple 本次更新前从 TableHeap 读取的基础 Tuple；如果当前处于删除状态，则为 nullptr。
+ * @param target_tuple 本次更新后的目标 Tuple；如果本次操作是删除，则为 nullptr。
+ * @param log 原有的 UndoLog。
+ * @return 更新后的 UndoLog。
  */
 auto GenerateUpdatedUndoLog(const Schema *schema, const Tuple *base_tuple, const Tuple *target_tuple,
                             const UndoLog &log) -> UndoLog {
@@ -136,7 +132,7 @@ auto GenerateUpdatedUndoLog(const Schema *schema, const Tuple *base_tuple, const
 
 void TxnMgrDbg(const std::string &info, TransactionManager *txn_mgr, const TableInfo *table_info,
                TableHeap *table_heap) {
-  // always use stderr for printing logs...
+  // 日志打印一律输出到 stderr……
   fmt::println(stderr, "debug_hook: {}", info);
 
   fmt::println(
@@ -144,8 +140,7 @@ void TxnMgrDbg(const std::string &info, TransactionManager *txn_mgr, const Table
       "You see this line of text because you have not implemented `TxnMgrDbg`. You should do this once you have "
       "finished task 2. Implementing this helper function will save you a lot of time for debugging in later tasks.");
 
-  // We recommend implementing this function as traversing the table heap and print the version chain. An example output
-  // of our reference solution:
+  // 建议将此函数实现为遍历 TableHeap 并打印版本链。参考实现的输出示例如下：
   //
   // debug_hook: before verify scan
   // RID=0/0 ts=txn8 tuple=(1, <NULL>, <NULL>)

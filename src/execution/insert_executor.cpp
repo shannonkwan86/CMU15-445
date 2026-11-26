@@ -56,6 +56,7 @@ auto InsertExecutor::Next(std::vector<bustub::Tuple> *tuple_batch, std::vector<b
   }
 
   auto *catalog = exec_ctx_->GetCatalog();
+  auto *txn = exec_ctx_->GetTransaction();
   auto table_info = catalog->GetTable(plan_->GetTableOid());
   auto indexes = catalog->GetTableIndexes(table_info->name_);
 
@@ -66,16 +67,19 @@ auto InsertExecutor::Next(std::vector<bustub::Tuple> *tuple_batch, std::vector<b
   // 区别于 SeqScan：不按 batch_size 截断，而是一口气把子执行器的所有待插入行全拉完
   while (child_executor_->Next(&child_tuples, &child_rids, batch_size)) {
     for (const auto &tuple : child_tuples) {
-      // 1. 先插入堆表（TableHeap），拿到新分配的 RID
-      auto new_rid = table_info->table_->InsertTuple(TupleMeta{0, false}, tuple);
+      // 1. 插入堆表（TableHeap），打上当前事务的临时时间戳（未提交前仅本事务可见）
+      auto new_rid = table_info->table_->InsertTuple(TupleMeta{txn->GetTransactionTempTs(), false}, tuple);
       if (!new_rid.has_value()) {
         continue;
       }
 
-      // 2. 区别于 SeqScan：写操作必须同步更新该表上的所有索引
+      // 2. 将新插入行的 (table_oid, rid) 记入当前事务的写集合，供 Commit / Abort 使用
+      txn->AppendWriteSet(table_info->oid_, *new_rid);
+
+      // 3. 区别于 SeqScan：写操作必须同步更新该表上的所有索引
       for (const auto &index_info : indexes) {
         auto key = tuple.KeyFromTuple(table_info->schema_, index_info->key_schema_, index_info->index_->GetKeyAttrs());
-        index_info->index_->InsertEntry(key, *new_rid, exec_ctx_->GetTransaction());
+        index_info->index_->InsertEntry(key, *new_rid, txn);
       }
       ++inserted_count;
     }

@@ -200,27 +200,60 @@ auto GenerateUpdatedUndoLog(const Schema *schema, const Tuple *base_tuple, const
 
 void TxnMgrDbg(const std::string &info, TransactionManager *txn_mgr, const TableInfo *table_info,
                TableHeap *table_heap) {
-  // 日志打印一律输出到 stderr……
+  // 日志打印一律输出到 stderr
   fmt::println(stderr, "debug_hook: {}", info);
 
-  fmt::println(
-      stderr,
-      "You see this line of text because you have not implemented `TxnMgrDbg`. You should do this once you have "
-      "finished task 2. Implementing this helper function will save you a lot of time for debugging in later tasks.");
+  const auto &schema = table_info->schema_;
+  const auto col_cnt = schema.GetColumnCount();
 
-  // 建议将此函数实现为遍历 TableHeap 并打印版本链。参考实现的输出示例如下：
-  //
-  // debug_hook: before verify scan
-  // RID=0/0 ts=txn8 tuple=(1, <NULL>, <NULL>)
-  //   txn8@0 (2, _, _) ts=1
-  // RID=0/1 ts=3 tuple=(3, <NULL>, <NULL>)
-  //   txn5@0 <del> ts=2
-  //   txn3@0 (4, <NULL>, <NULL>) ts=1
-  // RID=0/2 ts=4 <del marker> tuple=(<NULL>, <NULL>, <NULL>)
-  //   txn7@0 (5, <NULL>, <NULL>) ts=3
-  // RID=0/3 ts=txn6 <del marker> tuple=(<NULL>, <NULL>, <NULL>)
-  //   txn6@0 (6, <NULL>, <NULL>) ts=2
-  //   txn3@1 (7, _, _) ts=1
+  for (auto iter = table_heap->MakeEagerIterator(); !iter.IsEnd(); ++iter) {
+    auto rid = iter.GetRID();
+    auto [meta, tuple, undo_link] = GetTupleAndUndoLink(txn_mgr, table_heap, rid);
+
+    // 格式化时间戳：未提交显示 txnX，已提交显示数字
+    std::string ts_str =
+        meta.ts_ >= TXN_START_ID ? fmt::format("txn{}", meta.ts_ ^ TXN_START_ID) : fmt::format("{}", meta.ts_);
+    std::string del_str = meta.is_deleted_ ? " <del marker>" : "";
+    fmt::println(stderr, "RID={}/{} ts={}{} tuple={}", rid.GetPageId(), rid.GetSlotNum(), ts_str, del_str,
+                 tuple.ToString(&schema));
+
+    // 沿版本指针打印整条 UndoLog 链
+    auto link = undo_link;
+    while (link.has_value() && link->IsValid()) {
+      auto log_opt = txn_mgr->GetUndoLogOptional(*link);
+      if (!log_opt.has_value()) {
+        fmt::println(stderr, "  txn{}@{} <gc'd>", link->prev_txn_ ^ TXN_START_ID, link->prev_log_idx_);
+        break;
+      }
+      const auto &log = *log_opt;
+      if (log.is_deleted_) {
+        fmt::println(stderr, "  txn{}@{} <del> ts={}", link->prev_txn_ ^ TXN_START_ID, link->prev_log_idx_, log.ts_);
+      } else {
+        std::vector<Column> partial_cols;
+        for (uint32_t i = 0; i < col_cnt; ++i) {
+          if (log.modified_fields_[i]) {
+            partial_cols.push_back(schema.GetColumn(i));
+          }
+        }
+        Schema partial_schema(partial_cols);
+        std::string vals = "(";
+        uint32_t partial_idx = 0;
+        for (uint32_t i = 0; i < col_cnt; ++i) {
+          if (i > 0) {
+            vals += ", ";
+          }
+          if (log.modified_fields_[i]) {
+            vals += log.tuple_.GetValue(&partial_schema, partial_idx++).ToString();
+          } else {
+            vals += "_";
+          }
+        }
+        vals += ")";
+        fmt::println(stderr, "  txn{}@{} {} ts={}", link->prev_txn_ ^ TXN_START_ID, link->prev_log_idx_, vals, log.ts_);
+      }
+      link = log.prev_version_;
+    }
+  }
 }
 
 }  // namespace bustub

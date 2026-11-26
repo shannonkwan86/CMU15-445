@@ -21,11 +21,28 @@ auto Watermark::AddTxn(timestamp_t read_ts) -> void {
     throw Exception("read ts < commit ts");
   }
 
-  // TODO(P4): 实现此处逻辑！
+  auto &count = current_reads_[read_ts];
+  if (count == 0) {
+    ordered_reads_.insert(read_ts);
+  }
+  ++count;
+  watermark_ = *ordered_reads_.begin();
 }
 
 auto Watermark::RemoveTxn(timestamp_t read_ts) -> void {
-  // TODO(P4): 实现此处逻辑！
+  auto iter = current_reads_.find(read_ts);
+  if (iter == current_reads_.end()) {
+    return;
+  }
+  if (--iter->second == 0) {
+    current_reads_.erase(iter);
+    ordered_reads_.erase(read_ts);
+  }
+  if (ordered_reads_.empty()) {
+    watermark_ = commit_ts_;
+  } else {
+    watermark_ = *ordered_reads_.begin();
+  }
 }
 
 }  // namespace bustub

@@ -82,7 +82,50 @@ auto GenerateSortKey(const Tuple &tuple, const std::vector<OrderBy> &order_bys, 
  */
 auto ReconstructTuple(const Schema *schema, const Tuple &base_tuple, const TupleMeta &base_meta,
                       const std::vector<UndoLog> &undo_logs) -> std::optional<Tuple> {
-  UNIMPLEMENTED("not implemented");
+  const auto col_cnt = schema->GetColumnCount();
+  bool is_deleted = base_meta.is_deleted_;
+
+  // 1. 先把 TableHeap 里最新版本的所有列拆出来作为底稿
+  std::vector<Value> values;
+  values.reserve(col_cnt);
+  for (uint32_t i = 0; i < col_cnt; ++i) {
+    values.push_back(base_tuple.GetValue(schema, i));
+  }
+
+  // 2. 从新到旧依次应用每条 UndoLog（相当于一路按 Ctrl+Z 回滚）
+  for (const auto &log : undo_logs) {
+    if (log.is_deleted_) {
+      is_deleted = true;
+      continue;
+    }
+
+    is_deleted = false;
+    // 拼出这条 UndoLog 对应的瘦身版局部 Schema
+    std::vector<Column> partial_cols;
+    for (uint32_t i = 0; i < col_cnt; ++i) {
+      if (log.modified_fields_[i]) {
+        partial_cols.push_back(schema->GetColumn(i));
+      }
+    }
+    Schema partial_schema(partial_cols);
+
+    // 双下标对齐，把改过的列覆写回 values
+    uint32_t partial_idx = 0;
+    for (uint32_t i = 0; i < col_cnt; ++i) {
+      if (log.modified_fields_[i]) {
+        values[i] = log.tuple_.GetValue(&partial_schema, partial_idx++);
+      }
+    }
+  }
+
+  // 3. 如果最终处于删除状态返回 nullopt，否则用完整 schema 打包返回
+  if (is_deleted) {
+    return std::nullopt;
+  }
+
+  Tuple result(values, schema);
+  result.SetRid(base_tuple.GetRid());
+  return result;
 }
 
 /**
@@ -98,7 +141,32 @@ auto ReconstructTuple(const Schema *schema, const Tuple &base_tuple, const Tuple
  */
 auto CollectUndoLogs(RID rid, const TupleMeta &base_meta, const Tuple &base_tuple, std::optional<UndoLink> undo_link,
                      Transaction *txn, TransactionManager *txn_mgr) -> std::optional<std::vector<UndoLog>> {
-  UNIMPLEMENTED("not implemented");
+  const auto read_ts = txn->GetReadTs();
+  const auto temp_ts = txn->GetTransactionTempTs();
+
+  // 1. 最新数据已提交且不晚于当前快照，或是当前事务自己的未提交修改：直接可见，无需回滚
+  if (base_meta.ts_ <= read_ts || base_meta.ts_ == temp_ts) {
+    return std::vector<UndoLog>{};
+  }
+
+  // 2. 最新数据太新或被其他未提交事务修改：沿版本指针逐条收集 UndoLog
+  std::vector<UndoLog> undo_logs;
+  auto link = undo_link;
+  while (link.has_value() && link->IsValid()) {
+    auto log_opt = txn_mgr->GetUndoLogOptional(*link);
+    if (!log_opt.has_value()) {
+      return std::nullopt;
+    }
+    undo_logs.push_back(*log_opt);
+    // 找到第一条 ts <= read_ts 的历史版本，说明已回滚到当前快照之内，立刻停止
+    if (log_opt->ts_ <= read_ts) {
+      return undo_logs;
+    }
+    link = log_opt->prev_version_;
+  }
+
+  // 3. 指针走到尽头仍未遇到 ts <= read_ts 的版本：该行在当前快照时间点尚不存在
+  return std::nullopt;
 }
 
 /**

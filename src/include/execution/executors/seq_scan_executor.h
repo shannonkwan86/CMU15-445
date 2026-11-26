@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -41,6 +42,8 @@ class SeqScanExecutor : public AbstractExecutor {
  private:
   /** 待执行的顺序扫描计划节点 */
   const SeqScanPlanNode *plan_;
+  /** 目标表信息（包含 TableHeap） */
+  std::shared_ptr<TableInfo> table_info_;
   /** 用于扫描 TableHeap 的表迭代器 */
   std::optional<TableIterator> iter_;
 };

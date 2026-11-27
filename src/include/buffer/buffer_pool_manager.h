@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <condition_variable>  // NOLINT
 #include <list>
 #include <memory>
@@ -102,8 +103,8 @@ class FrameHeader {
   /** @brief 本 frame 上的 pin 计数，用于把页保持在内存中。 */
   std::atomic<size_t> pin_count_;
 
-  /** @brief 脏标记。 */
-  bool is_dirty_;
+  /** @brief 脏标记。多个读守卫可以在持有共享页锁时读取或清除它。 */
+  std::atomic<bool> is_dirty_{false};
 
   /**
    * @brief 指向本 frame 所持有的页数据的指针。

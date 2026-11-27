@@ -90,6 +90,16 @@ class GenericComparator {
       Value lhs_value = (lhs.ToValue(key_schema_, i));
       Value rhs_value = (rhs.ToValue(key_schema_, i));
 
+      // Ascending index scans use the same NULLS FIRST order as the default sort.
+      const bool lhs_null = lhs_value.IsNull();
+      const bool rhs_null = rhs_value.IsNull();
+      if (lhs_null != rhs_null) {
+        return lhs_null ? -1 : 1;
+      }
+      if (lhs_null) {
+        continue;
+      }
+
       if (lhs_value.CompareLessThan(rhs_value) == CmpBool::CmpTrue) {
         return -1;
       }

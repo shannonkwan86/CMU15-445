@@ -49,8 +49,9 @@ auto Optimizer::OptimizeOrderByAsIndexScan(const AbstractPlanNodeRef &plan) -> A
 
     std::vector<uint32_t> order_by_column_ids;
     for (const auto &[order_type, order_null, expr] : order_bys) {
-      // Order type is asc or default
-      if (order_type != OrderByType::ASC && order_type != OrderByType::DEFAULT) {
+      // The forward index traversal is ascending with NULLS FIRST.
+      if ((order_type != OrderByType::ASC && order_type != OrderByType::DEFAULT) ||
+          order_null == OrderByNullType::NULLS_LAST) {
         return optimized_plan;
       }
 

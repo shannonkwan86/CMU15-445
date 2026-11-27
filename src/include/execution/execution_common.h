@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -58,6 +59,26 @@ auto GenerateNewUndoLog(const Schema *schema, const Tuple *base_tuple, const Tup
 
 auto GenerateUpdatedUndoLog(const Schema *schema, const Tuple *base_tuple, const Tuple *target_tuple,
                             const UndoLog &log) -> UndoLog;
+
+/**
+ * @brief 判断对某个版本执行写操作（更新/删除）时是否发生写写冲突。
+ * @param meta 该 Tuple 在 TableHeap 中的当前元数据
+ * @param txn 发起写操作的事务
+ * @return true 表示存在冲突，当前事务不应修改该 Tuple
+ */
+auto IsWriteWriteConflict(const TupleMeta &meta, Transaction *txn) -> bool;
+
+/**
+ * @brief 以 MVCC 语义修改（更新或删除）TableHeap 中的一条 Tuple。
+ *
+ * 依次完成：写写冲突检查 → 生成或合并 UndoLog 并挂到版本链头 → 就地更新堆表 Tuple 及其时间戳 →
+ * 记入事务写集合。整个过程对同一行是原子的。
+ *
+ * @param target_tuple 更新后的新 Tuple；传 `std::nullopt` 表示删除
+ * @return true 表示修改成功；false 表示发生写写冲突（此时未改动任何数据）
+ */
+auto Modify(TransactionManager *txn_mgr, Transaction *txn, const TableInfo *table_info, RID rid,
+            std::optional<Tuple> target_tuple) -> bool;
 
 void TxnMgrDbg(const std::string &info, TransactionManager *txn_mgr, const TableInfo *table_info,
                TableHeap *table_heap);

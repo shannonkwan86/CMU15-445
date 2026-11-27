@@ -11,7 +11,10 @@
 //===----------------------------------------------------------------------===//
 
 #include <memory>
+#include "common/exception.h"
 #include "common/macros.h"
+#include "concurrency/transaction.h"
+#include "execution/execution_common.h"
 #include "type/value_factory.h"
 
 #include "execution/executors/delete_executor.h"
@@ -54,6 +57,8 @@ auto DeleteExecutor::Next(std::vector<bustub::Tuple> *tuple_batch, std::vector<b
   }
 
   auto *catalog = exec_ctx_->GetCatalog();
+  auto *txn = exec_ctx_->GetTransaction();
+  auto *txn_mgr = exec_ctx_->GetTransactionManager();
   auto table_info = catalog->GetTable(plan_->GetTableOid());
   auto indexes = catalog->GetTableIndexes(table_info->name_);
 
@@ -66,13 +71,17 @@ auto DeleteExecutor::Next(std::vector<bustub::Tuple> *tuple_batch, std::vector<b
       const auto &tuple = child_tuples[i];
       const auto &rid = child_rids[i];
 
-      // 1. 在堆表中将对应 RID 标记为逻辑删除（is_deleted_ = true）
-      table_info->table_->UpdateTupleMeta(TupleMeta{0, true}, rid);
+      // 1. 以 MVCC 方式删除：把整行旧值抄进 UndoLog，堆里打上删除标记并换成本事务临时时间戳
+      //    目标 Tuple 传 nullopt 表示“删除”；有写写冲突时标记 TAINTED 并让整条语句失败
+      if (!Modify(txn_mgr, txn, table_info.get(), rid, std::nullopt)) {
+        txn->SetTainted();
+        throw ExecutionException("write-write conflict detected in delete");
+      }
 
-      // 2. 同步从表上的所有索引中删除对应键值
+      // 2. 同步从表上的所有索引中删除对应键值（索引不参与 MVCC 回滚）
       for (const auto &index_info : indexes) {
         auto key = tuple.KeyFromTuple(table_info->schema_, index_info->key_schema_, index_info->index_->GetKeyAttrs());
-        index_info->index_->DeleteEntry(key, rid, exec_ctx_->GetTransaction());
+        index_info->index_->DeleteEntry(key, rid, txn);
       }
       ++deleted_count;
     }

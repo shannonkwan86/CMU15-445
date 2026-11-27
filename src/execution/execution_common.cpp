@@ -13,6 +13,7 @@
 #include "execution/execution_common.h"
 
 #include "catalog/catalog.h"
+#include "common/config.h"
 #include "common/macros.h"
 #include "concurrency/transaction_manager.h"
 #include "fmt/core.h"
@@ -263,6 +264,82 @@ auto GenerateUpdatedUndoLog(const Schema *schema, const Tuple *base_tuple, const
 
   Schema new_schema(new_cols);
   return UndoLog{false, std::move(new_modified), Tuple{new_values, &new_schema}, log.ts_, log.prev_version_};
+}
+
+/**
+ * @brief 判断对一个版本的写操作是否为写写冲突。
+ *
+ * 只有三种情况不算冲突：
+ * - 版本本来就归本事务（带着本事务的临时时间戳）—— 自修改；
+ * - 版本是已提交的，且不晚于本事务快照（`ts_ <= read_ts`）；
+ * - 版本是 `ts_ = 0` 的“从未真正存在”的行（本事务插入又删除）。
+ */
+auto IsWriteWriteConflict(const TupleMeta &meta, Transaction *txn) -> bool {
+  // 1. 版本归本事务管：自修改不算冲突
+  if (meta.ts_ == txn->GetTransactionTempTs()) {
+    return false;
+  }
+  // 2. 版本带着某个未提交事务的临时时间戳：别的活事务正在改这一行
+  if (meta.ts_ >= TXN_START_ID) {
+    return true;
+  }
+  // 3. 已提交版本比我快照更新：我 begin 之后有别人提交过修改，我看到的已经是旧数据
+  return meta.ts_ > txn->GetReadTs();
+}
+
+/**
+ * @brief 以 MVCC 语义修改一条 Tuple：更新或删除都走这里。
+ */
+auto Modify(TransactionManager *txn_mgr, Transaction *txn, const TableInfo *table_info, RID rid,
+            std::optional<Tuple> target_tuple) -> bool {
+  auto *table_heap = table_info->table_.get();
+  const auto &schema = table_info->schema_;
+  // 删除时没有目标 Tuple，用空指针区分“更新”与“删除”
+  const Tuple *target = target_tuple.has_value() ? &*target_tuple : nullptr;
+
+  // 1. 原子地取出这一行的物理内容与版本链头
+  auto [meta, base_tuple, undo_link] = GetTupleAndUndoLink(txn_mgr, table_heap, rid);
+
+  // 2. 写写冲突检查：冲突时一行数据都不动，交给调用方把事务标记成 TAINTED
+  if (IsWriteWriteConflict(meta, txn)) {
+    return false;
+  }
+
+  // 3. 已删除的版本对上层来说是“没有基础行”，生成 undo log 时用 nullptr 表示
+  const Tuple *base = meta.is_deleted_ ? nullptr : &base_tuple;
+  std::optional<UndoLink> new_undo_link;
+
+  if (meta.ts_ == txn->GetTransactionTempTs()) {
+    // 3a. 自修改：这一行已经归本事务管
+    if (undo_link.has_value() && undo_link->IsValid()) {
+      // 本事务已经改过它 → 把本次变化合并进已有那条 undo log，保证一个 RID 只有一条
+      BUSTUB_ASSERT(undo_link->prev_txn_ == txn->GetTransactionId(), "undo log should belong to current txn");
+      auto old_log = txn->GetUndoLog(undo_link->prev_log_idx_);
+      txn->ModifyUndoLog(undo_link->prev_log_idx_, GenerateUpdatedUndoLog(&schema, base, target, old_log));
+      new_undo_link = undo_link;
+    }
+    // 没有 undo log：这行是本事务自己插入的，从未对外可见，不用留旧值
+  } else {
+    // 3b. 本事务第一次改这一行：把旧值抄成一条新 undo log，挂到链头
+    auto prev_version = undo_link.value_or(UndoLink{});
+    new_undo_link = txn->AppendUndoLog(GenerateNewUndoLog(&schema, base, target, meta.ts_, prev_version));
+  }
+
+  // 4. 写回堆表：内容就地改成新值（删除则保留原内容），时间戳换成本事务的临时戳
+  TupleMeta new_meta{txn->GetTransactionTempTs(), target == nullptr};
+  const Tuple &new_tuple = target == nullptr ? base_tuple : *target;
+  // check 在页写锁内再次确认期间没有别人动过这一行
+  const auto expected_ts = meta.ts_;
+  const auto expected_deleted = meta.is_deleted_;
+  UpdateTupleAndUndoLink(
+      txn_mgr, rid, new_undo_link, table_heap, txn, new_meta, new_tuple,
+      [expected_ts, expected_deleted](const TupleMeta &cur_meta, const Tuple &, RID, std::optional<UndoLink>) {
+        return cur_meta.ts_ == expected_ts && cur_meta.is_deleted_ == expected_deleted;
+      });
+
+  // 5. 记进写集合：提交时统一把临时时间戳升级成 commit_ts，别人这时才看得见
+  txn->AppendWriteSet(table_info->oid_, rid);
+  return true;
 }
 
 void TxnMgrDbg(const std::string &info, TransactionManager *txn_mgr, const TableInfo *table_info,

@@ -16,7 +16,9 @@
 #include <utility>
 #include <vector>
 
+#include "common/exception.h"
 #include "common/macros.h"
+#include "storage/page/intermediate_result_page.h"
 #include "type/value_factory.h"
 
 namespace bustub {
@@ -49,6 +51,8 @@ HashJoinExecutor::HashJoinExecutor(ExecutorContext *exec_ctx, const HashJoinPlan
   }
 }
 
+HashJoinExecutor::~HashJoinExecutor() { ClearPartitions(); }
+
 auto HashJoinExecutor::MakeJoinKey(const Tuple &tuple, const Schema &schema,
                                    const std::vector<AbstractExpressionRef> &exprs) const -> HashJoinKey {
   std::vector<Value> keys;
@@ -78,29 +82,144 @@ auto HashJoinExecutor::MakeJoinedTuple(const Tuple &left_tuple, const Tuple *rig
   return {std::move(values), &GetOutputSchema()};
 }
 
-/** 初始化哈希连接 */
-void HashJoinExecutor::Init() {
-  left_child_->Init();
-  right_child_->Init();
-  ht_.clear();
-  left_tuples_.clear();
-  left_rids_.clear();
-  left_idx_ = 0;
-  matched_right_tuples_ = nullptr;
-  right_idx_ = 0;
+void HashJoinExecutor::AppendToPartition(const Tuple &tuple, uint32_t page_budget, Partition *partition) {
+  auto *bpm = exec_ctx_->GetBufferPoolManager();
+  const auto bytes = sizeof(uint32_t) + IntermediateResultPage::TupleStorageBytes(tuple);
+  if (bytes > IntermediateResultPage::PAYLOAD_SIZE) {
+    throw ExecutionException("Hash join tuple exceeds IntermediateResultPage");
+  }
 
-  // Build 阶段：将右表所有非 NULL 连接键的 Tuple 建入内存哈希表
-  const auto &right_schema = right_child_->GetOutputSchema();
-  std::vector<Tuple> right_tuples{};
-  std::vector<RID> right_rids{};
-  while (right_child_->Next(&right_tuples, &right_rids, BUSTUB_BATCH_SIZE)) {
-    for (auto &tuple : right_tuples) {
-      auto key = MakeJoinKey(tuple, right_schema, plan_->RightJoinKeyExpressions());
-      if (!HasNullKey(key)) {
-        ht_[std::move(key)].push_back(std::move(tuple));
+  // 较宽的单行独占一页，其余构建页最多保存 4 KB 的 Tuple。
+  const bool new_page = partition->pages_.empty() || partition->tail_bytes_ + bytes > page_budget;
+  if (new_page) {
+    partition->pages_.push_back(bpm->NewPage());
+    partition->tail_bytes_ = 0;
+  }
+  auto guard = bpm->WritePage(partition->pages_.back());
+  auto *page = guard.AsMut<IntermediateResultPage>();
+  if (new_page) {
+    page->Init();
+  }
+  const bool appended = page->Append(tuple);
+  BUSTUB_ENSURE(appended, "Hash join partition page has insufficient reserved space");
+  partition->tail_bytes_ += bytes;
+}
+
+void HashJoinExecutor::PartitionInput(AbstractExecutor *child, const std::vector<AbstractExpressionRef> &exprs,
+                                      bool keep_nulls, uint32_t page_budget, Partitions *partitions) {
+  const auto &schema = child->GetOutputSchema();
+  std::vector<Tuple> tuples;
+  std::vector<RID> rids;
+  while (child->Next(&tuples, &rids, BUSTUB_BATCH_SIZE)) {
+    for (const auto &tuple : tuples) {
+      const auto key = MakeJoinKey(tuple, schema, exprs);
+      const auto has_null = HasNullKey(key);
+      if (!has_null || keep_nulls) {
+        const auto partition = has_null ? 0 : std::hash<HashJoinKey>{}(key) % PARTITION_COUNT;
+        AppendToPartition(tuple, page_budget, &(*partitions)[partition]);
       }
     }
   }
+}
+
+void HashJoinExecutor::LoadPage(page_id_t page_id, std::vector<Tuple> *tuples) const {
+  auto guard = exec_ctx_->GetBufferPoolManager()->ReadPage(page_id);
+  const auto *page = guard.As<IntermediateResultPage>();
+  tuples->clear();
+  tuples->reserve(page->GetNumTuples());
+  for (uint32_t idx = 0; idx < page->GetNumTuples(); ++idx) {
+    tuples->push_back(page->GetTuple(idx));
+  }
+}
+
+void HashJoinExecutor::ClearPartition(Partition *partition) {
+  auto *bpm = exec_ctx_->GetBufferPoolManager();
+  for (const auto page_id : partition->pages_) {
+    bpm->DeletePage(page_id);
+  }
+  partition->pages_.clear();
+  partition->tail_bytes_ = 0;
+}
+
+void HashJoinExecutor::ClearPartitions() {
+  for (size_t idx = 0; idx < PARTITION_COUNT; ++idx) {
+    ClearPartition(&left_partitions_[idx]);
+    ClearPartition(&right_partitions_[idx]);
+  }
+}
+
+void HashJoinExecutor::Init() {
+  ClearPartitions();
+  matches_ = nullptr;
+  ht_.clear();
+  left_tuples_.clear();
+  right_tuples_.clear();
+  partition_idx_ = 0;
+  left_page_idx_ = 0;
+
+  try {
+    left_child_->Init();
+    PartitionInput(left_child_.get(), plan_->LeftJoinKeyExpressions(), plan_->GetJoinType() == JoinType::LEFT,
+                   BUILD_PAGE_BUDGET, &left_partitions_);
+    right_child_->Init();
+    PartitionInput(right_child_.get(), plan_->RightJoinKeyExpressions(), false, IntermediateResultPage::PAYLOAD_SIZE,
+                   &right_partitions_);
+  } catch (...) {
+    ClearPartitions();
+    throw;
+  }
+}
+
+auto HashJoinExecutor::LoadNextBuildPage() -> bool {
+  while (partition_idx_ < PARTITION_COUNT) {
+    const auto &left_pages = left_partitions_[partition_idx_].pages_;
+    const auto &right_pages = right_partitions_[partition_idx_].pages_;
+    if (left_page_idx_ == left_pages.size() || (right_pages.empty() && plan_->GetJoinType() == JoinType::INNER)) {
+      ClearPartition(&left_partitions_[partition_idx_]);
+      ClearPartition(&right_partitions_[partition_idx_]);
+      ++partition_idx_;
+      left_page_idx_ = 0;
+      continue;
+    }
+
+    LoadPage(left_pages[left_page_idx_++], &left_tuples_);
+    for (size_t idx = 0; idx < left_tuples_.size(); ++idx) {
+      auto key = MakeJoinKey(left_tuples_[idx], left_child_->GetOutputSchema(), plan_->LeftJoinKeyExpressions());
+      if (!HasNullKey(key)) {
+        ht_[std::move(key)].push_back(idx);
+      }
+    }
+    left_matched_.assign(left_tuples_.size(), false);
+    unmatched_idx_ = 0;
+    right_tuples_.clear();
+    right_page_idx_ = 0;
+    right_tuple_idx_ = 0;
+    return true;
+  }
+  return false;
+}
+
+auto HashJoinExecutor::FindNextProbeMatch() -> bool {
+  const auto &right_pages = right_partitions_[partition_idx_].pages_;
+  while (!ht_.empty()) {
+    if (right_tuple_idx_ == right_tuples_.size()) {
+      if (right_page_idx_ == right_pages.size()) {
+        break;
+      }
+      LoadPage(right_pages[right_page_idx_++], &right_tuples_);
+      right_tuple_idx_ = 0;
+    }
+    const auto key =
+        MakeJoinKey(right_tuples_[right_tuple_idx_], right_child_->GetOutputSchema(), plan_->RightJoinKeyExpressions());
+    const auto it = ht_.find(key);
+    if (it != ht_.end()) {
+      matches_ = &it->second;
+      match_idx_ = 0;
+      return true;
+    }
+    ++right_tuple_idx_;
+  }
+  return false;
 }
 
 /**
@@ -115,44 +234,36 @@ auto HashJoinExecutor::Next(std::vector<bustub::Tuple> *tuple_batch, std::vector
   tuple_batch->clear();
   rid_batch->clear();
 
-  const auto &left_schema = left_child_->GetOutputSchema();
-
-  // Probe 阶段：逐行读取左表并查哈希表配对
   while (tuple_batch->size() < batch_size) {
-    if (matched_right_tuples_ != nullptr) {
-      if (right_idx_ < matched_right_tuples_->size()) {
-        tuple_batch->push_back(MakeJoinedTuple(left_tuples_[left_idx_], &(*matched_right_tuples_)[right_idx_++]));
-        rid_batch->emplace_back();
-        continue;
-      }
-      matched_right_tuples_ = nullptr;
-      right_idx_ = 0;
-      ++left_idx_;
+    if (left_tuples_.empty() && !LoadNextBuildPage()) {
+      break;
     }
-
-    if (left_idx_ >= left_tuples_.size()) {
-      left_idx_ = 0;
-      if (!left_child_->Next(&left_tuples_, &left_rids_, batch_size)) {
-        break;
+    if (matches_ != nullptr || FindNextProbeMatch()) {
+      const auto left_idx = (*matches_)[match_idx_++];
+      tuple_batch->push_back(MakeJoinedTuple(left_tuples_[left_idx], &right_tuples_[right_tuple_idx_]));
+      rid_batch->emplace_back();
+      left_matched_[left_idx] = true;
+      if (match_idx_ == matches_->size()) {
+        matches_ = nullptr;
+        ++right_tuple_idx_;
       }
-      continue;
-    }
-
-    const auto &left_tuple = left_tuples_[left_idx_];
-    auto left_key = MakeJoinKey(left_tuple, left_schema, plan_->LeftJoinKeyExpressions());
-    auto it = HasNullKey(left_key) ? ht_.end() : ht_.find(left_key);
-
-    if (it != ht_.end() && !it->second.empty()) {
-      matched_right_tuples_ = &it->second;
-      right_idx_ = 0;
       continue;
     }
 
     if (plan_->GetJoinType() == JoinType::LEFT) {
-      tuple_batch->push_back(MakeJoinedTuple(left_tuple, nullptr));
-      rid_batch->emplace_back();
+      while (unmatched_idx_ < left_tuples_.size() && tuple_batch->size() < batch_size) {
+        const auto left_idx = unmatched_idx_++;
+        if (!left_matched_[left_idx]) {
+          tuple_batch->push_back(MakeJoinedTuple(left_tuples_[left_idx], nullptr));
+          rid_batch->emplace_back();
+        }
+      }
+      if (unmatched_idx_ < left_tuples_.size()) {
+        break;
+      }
     }
-    ++left_idx_;
+    ht_.clear();
+    left_tuples_.clear();
   }
 
   return !tuple_batch->empty();

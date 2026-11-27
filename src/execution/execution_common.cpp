@@ -181,7 +181,35 @@ auto CollectUndoLogs(RID rid, const TupleMeta &base_meta, const Tuple &base_tupl
  */
 auto GenerateNewUndoLog(const Schema *schema, const Tuple *base_tuple, const Tuple *target_tuple, timestamp_t ts,
                         UndoLink prev_version) -> UndoLog {
-  UNIMPLEMENTED("not implemented");
+  const auto col_cnt = schema->GetColumnCount();
+
+  // 1. 原行处于已删除态（在已删 RID 上重新插入）：撤销后应回到删除标记
+  if (base_tuple == nullptr) {
+    return UndoLog{true, std::vector<bool>(col_cnt, false), Tuple{}, ts, prev_version};
+  }
+
+  // 2. 本次是删除操作：需要完整保存原行所有列，以便后续重建
+  if (target_tuple == nullptr) {
+    return UndoLog{false, std::vector<bool>(col_cnt, true), *base_tuple, ts, prev_version};
+  }
+
+  // 3. 普通更新：逐列对比，只记录值发生变化的列在 base_tuple 中的旧值
+  std::vector<bool> modified_fields(col_cnt, false);
+  std::vector<Column> undo_cols;
+  std::vector<Value> undo_values;
+
+  for (uint32_t i = 0; i < col_cnt; ++i) {
+    auto old_val = base_tuple->GetValue(schema, i);
+    auto new_val = target_tuple->GetValue(schema, i);
+    if (!old_val.CompareExactlyEquals(new_val)) {
+      modified_fields[i] = true;
+      undo_cols.push_back(schema->GetColumn(i));
+      undo_values.push_back(std::move(old_val));
+    }
+  }
+
+  Schema undo_schema(undo_cols);
+  return UndoLog{false, std::move(modified_fields), Tuple{undo_values, &undo_schema}, ts, prev_version};
 }
 
 /**
@@ -195,7 +223,46 @@ auto GenerateNewUndoLog(const Schema *schema, const Tuple *base_tuple, const Tup
  */
 auto GenerateUpdatedUndoLog(const Schema *schema, const Tuple *base_tuple, const Tuple *target_tuple,
                             const UndoLog &log) -> UndoLog {
-  UNIMPLEMENTED("not implemented");
+  // 1. 如果本事务开始修改前这行就是已删除态，撤销后永远仍是删除态，直接返回原日志
+  if (log.is_deleted_) {
+    return log;
+  }
+
+  const auto col_cnt = schema->GetColumnCount();
+
+  // 2. 拼出原 UndoLog 的局部 Schema，用于读取其中已保存的原始旧值
+  std::vector<Column> old_cols;
+  for (uint32_t i = 0; i < col_cnt; ++i) {
+    if (log.modified_fields_[i]) {
+      old_cols.push_back(schema->GetColumn(i));
+    }
+  }
+  Schema old_schema(old_cols);
+
+  // 3. 按“只增不减”合并：已记录过的列保留原旧值，未记录过且本次发生变化的列从 base_tuple 补录
+  std::vector<bool> new_modified(col_cnt, false);
+  std::vector<Column> new_cols;
+  std::vector<Value> new_values;
+  uint32_t old_partial_idx = 0;
+
+  for (uint32_t i = 0; i < col_cnt; ++i) {
+    if (log.modified_fields_[i]) {
+      new_modified[i] = true;
+      new_cols.push_back(schema->GetColumn(i));
+      new_values.push_back(log.tuple_.GetValue(&old_schema, old_partial_idx++));
+    } else if (base_tuple != nullptr) {
+      auto old_val = base_tuple->GetValue(schema, i);
+      bool changed = (target_tuple == nullptr) || !old_val.CompareExactlyEquals(target_tuple->GetValue(schema, i));
+      if (changed) {
+        new_modified[i] = true;
+        new_cols.push_back(schema->GetColumn(i));
+        new_values.push_back(std::move(old_val));
+      }
+    }
+  }
+
+  Schema new_schema(new_cols);
+  return UndoLog{false, std::move(new_modified), Tuple{new_values, &new_schema}, log.ts_, log.prev_version_};
 }
 
 void TxnMgrDbg(const std::string &info, TransactionManager *txn_mgr, const TableInfo *table_info,

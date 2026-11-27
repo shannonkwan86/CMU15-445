@@ -117,6 +117,40 @@ void TransactionManager::Abort(Transaction *txn) {
 }
 
 /** @brief Stop-the-world 垃圾回收（GC）。仅在所有事务都不访问 TableHeap 时才会被调用。 */
-void TransactionManager::GarbageCollection() { UNIMPLEMENTED("not implemented"); }
+void TransactionManager::GarbageCollection() {
+  const auto watermark = GetWatermark();
+  std::unordered_set<txn_id_t> retained_txns;
+
+  for (const auto &table_name : catalog_->GetTableNames()) {
+    auto table_info = catalog_->GetTable(table_name);
+    auto &table = *table_info->table_;
+    for (auto iter = table.MakeIterator(); !iter.IsEnd(); ++iter) {
+      const auto rid = iter.GetRID();
+      if (table.GetTupleMeta(rid).ts_ <= watermark) {
+        continue;
+      }
+
+      for (auto link = GetUndoLink(rid); link.has_value() && link->IsValid();) {
+        const auto undo_log = GetUndoLog(*link);
+        retained_txns.insert(link->prev_txn_);
+        // 第一条达到 watermark 的日志也必须保留，快照需要应用它才能重建该版本。
+        if (undo_log.ts_ <= watermark) {
+          break;
+        }
+        link = undo_log.prev_version_;
+      }
+    }
+  }
+
+  for (auto iter = txn_map_.begin(); iter != txn_map_.end();) {
+    const auto state = iter->second->GetTransactionState();
+    if ((state == TransactionState::COMMITTED || state == TransactionState::ABORTED) &&
+        retained_txns.count(iter->first) == 0) {
+      iter = txn_map_.erase(iter);
+    } else {
+      ++iter;
+    }
+  }
+}
 
 }  // namespace bustub

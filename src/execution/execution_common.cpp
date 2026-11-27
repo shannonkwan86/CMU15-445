@@ -331,11 +331,14 @@ auto Modify(TransactionManager *txn_mgr, Transaction *txn, const TableInfo *tabl
   // check 在页写锁内再次确认期间没有别人动过这一行
   const auto expected_ts = meta.ts_;
   const auto expected_deleted = meta.is_deleted_;
-  UpdateTupleAndUndoLink(
+  const bool updated = UpdateTupleAndUndoLink(
       txn_mgr, rid, new_undo_link, table_heap, txn, new_meta, new_tuple,
       [expected_ts, expected_deleted](const TupleMeta &cur_meta, const Tuple &, RID, std::optional<UndoLink>) {
         return cur_meta.ts_ == expected_ts && cur_meta.is_deleted_ == expected_deleted;
       });
+  if (!updated) {
+    return false;
+  }
 
   // 5. 记进写集合：提交时统一把临时时间戳升级成 commit_ts，别人这时才看得见
   txn->AppendWriteSet(table_info->oid_, rid);

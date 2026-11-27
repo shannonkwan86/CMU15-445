@@ -66,25 +66,33 @@ auto DeleteExecutor::Next(std::vector<bustub::Tuple> *tuple_batch, std::vector<b
   std::vector<Tuple> child_tuples{};
   std::vector<RID> child_rids{};
 
+  // 先读完输入，避免本语句的删除影响后续批次。
+  std::vector<Tuple> buffered_tuples;
+  std::vector<RID> buffered_rids;
   while (child_executor_->Next(&child_tuples, &child_rids, batch_size)) {
-    for (size_t i = 0; i < child_tuples.size(); ++i) {
-      const auto &tuple = child_tuples[i];
-      const auto &rid = child_rids[i];
-
-      // 1. 以 MVCC 方式删除：把整行旧值抄进 UndoLog，堆里打上删除标记并换成本事务临时时间戳
-      //    目标 Tuple 传 nullopt 表示“删除”；有写写冲突时标记 TAINTED 并让整条语句失败
-      if (!Modify(txn_mgr, txn, table_info.get(), rid, std::nullopt)) {
-        txn->SetTainted();
-        throw ExecutionException("write-write conflict detected in delete");
-      }
-
-      // 2. 同步从表上的所有索引中删除对应键值（索引不参与 MVCC 回滚）
-      for (const auto &index_info : indexes) {
-        auto key = tuple.KeyFromTuple(table_info->schema_, index_info->key_schema_, index_info->index_->GetKeyAttrs());
-        index_info->index_->DeleteEntry(key, rid, txn);
-      }
-      ++deleted_count;
+    for (auto &tuple : child_tuples) {
+      buffered_tuples.push_back(std::move(tuple));
     }
+    buffered_rids.insert(buffered_rids.end(), child_rids.begin(), child_rids.end());
+  }
+
+  for (size_t i = 0; i < buffered_tuples.size(); ++i) {
+    const auto &tuple = buffered_tuples[i];
+    const auto &rid = buffered_rids[i];
+
+    // 1. 以 MVCC 方式删除：把整行旧值抄进 UndoLog，堆里打上删除标记并换成本事务临时时间戳
+    //    目标 Tuple 传 nullopt 表示“删除”；有写写冲突时标记 TAINTED 并让整条语句失败
+    if (!Modify(txn_mgr, txn, table_info.get(), rid, std::nullopt)) {
+      txn->SetTainted();
+      throw ExecutionException("write-write conflict detected in delete");
+    }
+
+    // 2. 同步从表上的所有索引中删除对应键值（索引不参与 MVCC 回滚）
+    for (const auto &index_info : indexes) {
+      auto key = tuple.KeyFromTuple(table_info->schema_, index_info->key_schema_, index_info->index_->GetKeyAttrs());
+      index_info->index_->DeleteEntry(key, rid, txn);
+    }
+    ++deleted_count;
   }
 
   tuple_batch->emplace_back(std::vector<Value>{ValueFactory::GetIntegerValue(deleted_count)}, &GetOutputSchema());

@@ -619,3 +619,21 @@ select t1.colA from temp_1 t1 inner join temp_4 t4 on t1.colA = t4.colA and t1.c
 23
 30
 35
+
+# Equal values of different types do not necessarily have the same hash.
+statement ok
+create table mixed_hash_lhs (a int);
+
+statement ok
+create table mixed_hash_rhs (a double);
+
+statement ok
+insert into mixed_hash_lhs values (1), (2);
+
+statement ok
+insert into mixed_hash_rhs values (1.0), (2.5);
+
+query I
+select count(*) from mixed_hash_lhs join mixed_hash_rhs on mixed_hash_lhs.a = mixed_hash_rhs.a;
+----
+1

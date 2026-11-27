@@ -20,6 +20,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "buffer/arc_replacer.h"
@@ -178,8 +179,7 @@ class BufferPoolManager {
    * @brief 等待「帧状态变化」的条件变量（全局一个）。
    *
    * 必须与 `bpm_latch_` 配对使用：`cv_.wait(lock, pred)` 会原子地放锁并睡下，
-   * 被唤醒时重新拿锁并检查 `pred`。只在两处 `notify_all()`：
-   * `LOADING -> VALID` 和 `FLUSHING -> EMPTY`。
+   * 被唤醒时重新拿锁并检查 `pred`。
    *
    * 用一个全局 cv 的代价是惊群（不相干的等待者也会被唤醒，检查条件不满足后继续睡），
    * 在 P1 的规模下可以忽略；换成每帧一个 cv 的维护风险更高。
@@ -191,6 +191,9 @@ class BufferPoolManager {
 
   /** @brief 页表，记录页与缓冲池 frame 之间的映射关系。 */
   std::unordered_map<page_id_t, frame_id_t> page_table_;
+
+  /** @brief 正在申请 frame 的页。后续请求等待该页进入页表或申请失败。 */
+  std::unordered_set<page_id_t> pending_loads_;
 
   /** @brief 一个空闲 frame 列表，其中不存放任何页的数据。 */
   std::list<frame_id_t> free_frames_;
@@ -219,34 +222,24 @@ class BufferPoolManager {
    */
 
   /**
-   * @brief 取一个可用的 frame，把它的 `pin_count_` 置 1 作为占位。
+   * @brief 取一个可用的 frame。
    *
-   * 返回时帧处于 `EMPTY` 状态、`pin_count_ == 1`、且不在 `page_table_` 里。
+   * 返回时帧处于 `EMPTY` 状态，且不在页表、空闲列表和替换器里。
    * 如果是从替换器淘汰来的，脏页的写回已经在这个函数内部**在锁外**完成。
    *
-   * **调用者不得持有 `bpm_latch_`。** 本函数内部自行加锁，返回时已释放。
+   * 调用者持有 `bpm_latch_`。函数在磁盘 I/O 期间释放锁，返回前重新获取。
    *
    * @return 成功则返回 frame ID；没有任何可淘汰的帧（全被 pin 住）时返回 `std::nullopt`。
    */
-  auto AcquireUsableFrame() -> std::optional<frame_id_t>;
-
-  /**
-   * @brief 把一个未被使用的帧还回缓冲池（`free_frames_`）。
-   *
-   * 用于「取到帧之后发现目标页已被别人加载」的路径。
-   *
-   * **调用者必须已经持有 `bpm_latch_`。**
-   */
-  void ReleaseUsableFrame(frame_id_t frame_id);
+  auto AcquireUsableFrame(std::unique_lock<std::mutex> *lock) -> std::optional<frame_id_t>;
 
   auto FetchFrame(page_id_t page_id, AccessType access_type) -> std::shared_ptr<FrameHeader>;
   /**
-   * @brief 把一个 frame 的数据写回磁盘，并在写完后清除脏标记。
+   * @brief 清除脏标记并把一个 frame 的数据写回磁盘。
    *
    * 如果 frame 不脏，则什么也不做。
    *
-   * **调用者必须已经持有 `bpm_latch_`。** 正因为如此，本函数不能调 `FlushPageUnsafe`
-   * （那会再拿一次同一把非递归锁，导致死锁）。
+   * 调用者必须持有 `bpm_latch_` 并确保写回期间页内容不会被修改。
    *
    * @param frame 要写回的 frame。
    * @param page_id 该 frame 当前存放的页的 ID。

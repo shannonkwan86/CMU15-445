@@ -18,6 +18,7 @@
 #include "concurrency/transaction_manager.h"
 #include "fmt/core.h"
 #include "storage/table/table_heap.h"
+#include "type/value_factory.h"
 
 namespace bustub {
 
@@ -85,12 +86,14 @@ auto ReconstructTuple(const Schema *schema, const Tuple &base_tuple, const Tuple
                       const std::vector<UndoLog> &undo_logs) -> std::optional<Tuple> {
   const auto col_cnt = schema->GetColumnCount();
   bool is_deleted = base_meta.is_deleted_;
+  const bool empty_tombstone = is_deleted && base_tuple.GetLength() == 0;
 
   // 1. 先把 TableHeap 里最新版本的所有列拆出来作为底稿
   std::vector<Value> values;
   values.reserve(col_cnt);
   for (uint32_t i = 0; i < col_cnt; ++i) {
-    values.push_back(base_tuple.GetValue(schema, i));
+    values.push_back(empty_tombstone ? ValueFactory::GetNullValueByType(schema->GetColumn(i).GetType())
+                                     : base_tuple.GetValue(schema, i));
   }
 
   // 2. 从新到旧依次应用每条 UndoLog（相当于一路按 Ctrl+Z 回滚）

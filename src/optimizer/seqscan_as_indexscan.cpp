@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -115,6 +116,14 @@ auto Optimizer::OptimizeSeqScanAsIndexScan(const bustub::AbstractPlanNodeRef &pl
   for (const auto &index_info : indexes) {
     const auto &key_attrs = index_info->index_->GetKeyAttrs();
     if (key_attrs.size() == 1 && key_attrs[0] == pred_res->col_idx_) {
+      const auto key_type = index_info->key_schema_.GetColumn(0).GetType();
+      // 保留不同类型间的比较语义，避免把可能截断或溢出的值转换成索引键。
+      if (std::any_of(pred_res->pred_keys_.begin(), pred_res->pred_keys_.end(), [key_type](const auto &key) {
+            const auto &val = static_cast<const ConstantValueExpression &>(*key).val_;
+            return !val.IsNull() && val.GetTypeId() != key_type;
+          })) {
+        return optimized_plan;
+      }
       return std::make_shared<IndexScanPlanNode>(seq_scan_plan.output_schema_, seq_scan_plan.table_oid_,
                                                  index_info->index_oid_, seq_scan_plan.filter_predicate_,
                                                  std::move(pred_res->pred_keys_));

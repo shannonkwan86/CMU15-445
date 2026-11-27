@@ -13,7 +13,7 @@
 #include <set>
 #include <utility>
 
-#include "common/macros.h"
+#include "common/exception.h"
 #include "execution/executors/index_scan_executor.h"
 
 namespace bustub {
@@ -30,13 +30,16 @@ void IndexScanExecutor::Init() {
   auto *catalog = exec_ctx_->GetCatalog();
   table_info_ = catalog->GetTable(plan_->table_oid_).get();
   auto index_info = catalog->GetIndex(plan_->GetIndexOid());
-  auto *tree = dynamic_cast<BPlusTreeIndexForTwoIntegerColumn *>(index_info->index_.get());
 
   rids_.clear();
   rid_idx_ = 0;
 
   if (plan_->pred_keys_.empty()) {
     // 模式 A：有序全扫（例如 ORDER BY 索引列），从 B+ 树最左侧叶子开始收集所有 RID
+    auto *tree = dynamic_cast<BPlusTreeIndexForTwoIntegerColumn *>(index_info->index_.get());
+    if (tree == nullptr) {
+      throw ExecutionException("Ordered index scan requires a supported B+ tree index");
+    }
     for (auto iter = tree->GetBeginIterator(); !iter.IsEnd(); ++iter) {
       rids_.push_back((*iter).second);
     }
@@ -44,10 +47,21 @@ void IndexScanExecutor::Init() {
   }
 
   // 模式 B：等值点查（例如 WHERE v1 = 2 或 4 = v1 OR v1 = 7），收集并去重所有命中的 RID
+  const auto &key_schema = index_info->key_schema_;
+  if (key_schema.GetColumnCount() != 1) {
+    throw ExecutionException("Index point lookup requires a single-column key");
+  }
+  const auto key_type = key_schema.GetColumn(0).GetType();
   std::set<std::pair<page_id_t, uint32_t>> seen_rids;
   for (const auto &key_expr : plan_->pred_keys_) {
     auto val = key_expr->Evaluate(nullptr, table_info_->schema_);
-    Tuple key_tuple{std::vector<Value>{val}, &index_info->key_schema_};
+    if (val.IsNull()) {
+      continue;
+    }
+    if (val.GetTypeId() != key_type) {
+      throw ExecutionException("Index lookup value does not match the index key type");
+    }
+    Tuple key_tuple{std::vector<Value>{val}, &key_schema};
     std::vector<RID> matched_rids;
     index_info->index_->ScanKey(key_tuple, &matched_rids, exec_ctx_->GetTransaction());
     for (const auto &rid : matched_rids) {

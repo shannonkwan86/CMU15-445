@@ -109,7 +109,29 @@ void TransactionManager::Abort(Transaction *txn) {
     throw Exception("txn not in running / tainted state");
   }
 
-  // TODO(P4): 实现中止（abort）逻辑！
+  for (const auto &[table_oid, rids] : txn->GetWriteSets()) {
+    auto table_info = catalog_->GetTable(table_oid);
+    auto *table = table_info->table_.get();
+    for (const auto &rid : rids) {
+      auto [meta, tuple, undo_link] = GetTupleAndUndoLink(this, table, rid);
+      if (meta.ts_ != txn->GetTransactionTempTs()) {
+        continue;
+      }
+
+      if (!undo_link.has_value() || !undo_link->IsValid()) {
+        // 本事务插入的新行没有历史版本。
+        UpdateTupleAndUndoLink(this, rid, std::nullopt, table, txn, TupleMeta{0, true}, tuple);
+        continue;
+      }
+
+      BUSTUB_ASSERT(undo_link->prev_txn_ == txn->GetTransactionId(), "undo log should belong to current txn");
+      const auto undo_log = txn->GetUndoLog(undo_link->prev_log_idx_);
+      const auto restored_tuple = ReconstructTuple(&table_info->schema_, tuple, meta, {undo_log});
+      const auto prev_link = undo_log.prev_version_.IsValid() ? std::optional{undo_log.prev_version_} : std::nullopt;
+      UpdateTupleAndUndoLink(this, rid, prev_link, table, txn, TupleMeta{undo_log.ts_, undo_log.is_deleted_},
+                             restored_tuple.has_value() ? *restored_tuple : tuple);
+    }
+  }
 
   std::unique_lock<std::shared_mutex> lck(txn_map_mutex_);
   txn->state_ = TransactionState::ABORTED;

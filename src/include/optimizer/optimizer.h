@@ -65,8 +65,6 @@ class Optimizer {
 
   auto OptimizeColumnPruning(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef;
 
-  auto OptimizeSortLimitAsTopN(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef;
-
   auto EstimatedCardinality(const std::string &table_name) -> std::optional<size_t>;
 
   /** Catalog 会在查询规划/优化过程中被使用。调用方需保证其生命周期长于

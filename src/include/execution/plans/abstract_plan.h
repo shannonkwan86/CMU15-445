@@ -46,8 +46,6 @@ enum class PlanType {
   Values,
   Projection,
   Sort,
-  TopN,
-  TopNPerGroup,
   MockScan,
   InitCheck,
   Window

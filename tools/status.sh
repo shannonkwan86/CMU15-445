@@ -20,7 +20,7 @@ grep -rn 'UNIMPLEMENTED("TODO(P2' src/ || echo "(none)"
 
 echo
 echo "=== 改动文件的格式检查 ==="
-files=$(git diff --name-only HEAD -- '*.cpp' '*.h')
+files=$(git diff --name-only --diff-filter=d HEAD -- '*.cpp' '*.h')
 if [ -z "$files" ]; then
   echo "(no changed files)"
 else

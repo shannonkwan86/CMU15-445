@@ -25,7 +25,6 @@
 #include "argparse/argparse.hpp"
 #include "binder/binder.h"
 #include "buffer/buffer_pool_manager.h"
-#include "buffer/lru_k_replacer.h"
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/rid.h"
@@ -157,7 +156,7 @@ auto main(int argc, char **argv) -> int {
   page_id_t page_id = bpm->NewPage();
 
   bustub::BPlusTree<bustub::GenericKey<8>, bustub::RID, bustub::GenericComparator<8>, -1> index("foo_pk", page_id,
-																								bpm.get(), comparator);
+                                                                                                bpm.get(), comparator);
 
   for (size_t key = 0; key < TOTAL_KEYS; key++) {
     bustub::GenericKey<8> index_key;

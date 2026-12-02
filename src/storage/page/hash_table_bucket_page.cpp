@@ -15,7 +15,6 @@
 #include "common/util/hash_util.h"
 #include "storage/index/generic_key.h"
 #include "storage/index/hash_comparator.h"
-#include "storage/table/tmp_tuple.h"
 
 namespace bustub {
 
@@ -177,7 +176,5 @@ template class HashTableBucketPage<GenericKey<8>, RID, GenericComparator<8>>;
 template class HashTableBucketPage<GenericKey<16>, RID, GenericComparator<16>>;
 template class HashTableBucketPage<GenericKey<32>, RID, GenericComparator<32>>;
 template class HashTableBucketPage<GenericKey<64>, RID, GenericComparator<64>>;
-
-// template class HashTableBucketPage<hash_t, TmpTuple, HashComparator>;
 
 }  // namespace bustub

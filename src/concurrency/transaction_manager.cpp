@@ -54,7 +54,91 @@ auto TransactionManager::Begin(IsolationLevel isolation_level) -> Transaction * 
 }
 
 /** @brief 校验事务是否满足可串行化（serializability）。测试不会直接调用此函数，你可以按需修改或删除。 */
-auto TransactionManager::VerifyTxn(Transaction *txn) -> bool { return true; }
+auto TransactionManager::VerifyTxn(Transaction *txn) -> bool {
+  // 1. 只读事务在快照隔离下天然可串行化，无需校验；未扫描过任何表也无冲突
+  if (txn->GetWriteSets().empty() || txn->GetScanPredicates().empty()) {
+    return true;
+  }
+
+  const auto read_ts = txn->GetReadTs();
+  const auto &scan_predicates = txn->GetScanPredicates();
+
+  // 2. 在共享锁下收集所有在当前事务 read_ts 之后提交的冲突事务写集，随后立刻释放锁避免重入死锁
+  std::unordered_map<table_oid_t, std::unordered_set<RID>> conflict_rids;
+  {
+    std::shared_lock<std::shared_mutex> lck(txn_map_mutex_);
+    for (const auto &[other_id, other_txn] : txn_map_) {
+      if (other_id == txn->GetTransactionId()) {
+        continue;
+      }
+      if (other_txn->GetTransactionState() != TransactionState::COMMITTED || other_txn->GetCommitTs() <= read_ts) {
+        continue;
+      }
+      for (const auto &[table_oid, rids] : other_txn->GetWriteSets()) {
+        if (scan_predicates.count(table_oid) == 0) {
+          continue;
+        }
+        conflict_rids[table_oid].insert(rids.begin(), rids.end());
+      }
+    }
+  }
+
+  auto matches_predicates = [](const Tuple &tuple, const Schema &schema,
+                               const std::vector<AbstractExpressionRef> &preds) -> bool {
+    for (const auto &pred : preds) {
+      if (pred == nullptr) {
+        return true;
+      }
+      auto val = pred->Evaluate(&tuple, schema);
+      if (!val.IsNull() && val.GetAs<bool>()) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // 3. 对每个被冲突事务改过的 RID，沿版本链重放直到 read_ts，检查改后与改前版本是否命中扫描谓词
+  for (const auto &[table_oid, rids] : conflict_rids) {
+    auto table_info = catalog_->GetTable(table_oid);
+    auto *table_heap = table_info->table_.get();
+    const auto &schema = table_info->schema_;
+    const auto &preds = scan_predicates.at(table_oid);
+
+    for (const auto &rid : rids) {
+      auto [meta, base_tuple, undo_link] = GetTupleAndUndoLink(this, table_heap, rid);
+
+      // 3a. 检查最新已提交版本（after image）；若为删除态或未提交临时版本则跳过
+      if (!meta.is_deleted_ && meta.ts_ > read_ts && meta.ts_ < TXN_START_ID) {
+        if (matches_predicates(base_tuple, schema, preds)) {
+          return false;
+        }
+      }
+
+      // 3b. 沿 UndoLog 链逐步回溯至 read_ts（含），检查每一个历史版本（before image / 中间版本）
+      std::vector<UndoLog> applied_logs;
+      auto link = undo_link;
+      while (link.has_value() && link->IsValid()) {
+        auto log_opt = GetUndoLogOptional(*link);
+        if (!log_opt.has_value()) {
+          break;
+        }
+        const auto &log = *log_opt;
+        applied_logs.push_back(log);
+
+        auto reconstructed = ReconstructTuple(&schema, base_tuple, meta, applied_logs);
+        if (reconstructed.has_value() && matches_predicates(*reconstructed, schema, preds)) {
+          return false;
+        }
+        if (log.ts_ <= read_ts) {
+          break;
+        }
+        link = log.prev_version_;
+      }
+    }
+  }
+
+  return true;
+}
 
 /**
  * 提交一个事务。

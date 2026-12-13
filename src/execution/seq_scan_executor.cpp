@@ -33,6 +33,8 @@ void SeqScanExecutor::Init() {
   auto table_oid = plan_->GetTableOid();
   // 用表编号查出对应的表信息（包含表结构和底层 TableHeap）
   table_info_ = catalog->GetTable(table_oid);
+  // 记录本次扫描的过滤谓词，供 SERIALIZABLE 隔离级别在提交时做 OCC 后向校验
+  exec_ctx_->GetTransaction()->AppendScanPredicate(table_oid, plan_->filter_predicate_);
   // 创建指向表头的 Eager 迭代器（固定扫描终点，避免扫到扫描期间新插入的行）
   iter_.emplace(table_info_->table_->MakeEagerIterator());
 }

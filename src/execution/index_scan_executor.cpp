@@ -32,6 +32,8 @@ void IndexScanExecutor::Init() {
   auto *catalog = exec_ctx_->GetCatalog();
   table_info_ = catalog->GetTable(plan_->table_oid_).get();
   auto index_info = catalog->GetIndex(plan_->GetIndexOid());
+  // 记录本次索引扫描的过滤谓词，供 SERIALIZABLE 隔离级别在提交时做 OCC 后向校验
+  exec_ctx_->GetTransaction()->AppendScanPredicate(plan_->table_oid_, plan_->filter_predicate_);
 
   rids_.clear();
   rid_idx_ = 0;

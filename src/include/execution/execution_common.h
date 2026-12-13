@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -79,6 +80,15 @@ auto IsWriteWriteConflict(const TupleMeta &meta, Transaction *txn) -> bool;
  */
 auto Modify(TransactionManager *txn_mgr, Transaction *txn, const TableInfo *table_info, RID rid,
             std::optional<Tuple> target_tuple) -> bool;
+
+/**
+ * @brief 以 MVCC 语义向表中插入一条 Tuple，并维护主键索引（含主键冲突检测与已删除 RID 原地复活）及其他索引。
+ *
+ * @return 插入成功返回对应的 RID；发生主键重复或写写冲突返回 `std::nullopt`（由调用方标记 TAINTED 并抛异常）
+ */
+auto InsertTupleWithIndex(TransactionManager *txn_mgr, Transaction *txn, const TableInfo *table_info,
+                          const std::vector<std::shared_ptr<IndexInfo>> &indexes, const Tuple &tuple)
+    -> std::optional<RID>;
 
 void TxnMgrDbg(const std::string &info, TransactionManager *txn_mgr, const TableInfo *table_info,
                TableHeap *table_heap);

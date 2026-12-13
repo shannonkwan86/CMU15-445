@@ -74,12 +74,19 @@ auto UpdateExecutor::Next(std::vector<bustub::Tuple> *tuple_batch, std::vector<b
     buffered_rids.insert(buffered_rids.end(), child_rids.begin(), child_rids.end());
   }
 
-  int32_t updated_count = 0;
-  for (size_t i = 0; i < buffered_tuples.size(); ++i) {
-    const auto &old_tuple = buffered_tuples[i];
-    const auto &rid = buffered_rids[i];
+  // 2. 先算好所有待更新行的新 Tuple，并检查是否有主键列发生变化
+  std::shared_ptr<IndexInfo> pk_index;
+  for (const auto &index_info : indexes) {
+    if (index_info->is_primary_key_) {
+      pk_index = index_info;
+      break;
+    }
+  }
 
-    // 2. 按 SET 的表达式逐列求值，拼出更新后的新 Tuple
+  std::vector<Tuple> new_tuples;
+  new_tuples.reserve(buffered_tuples.size());
+  bool pk_updated = false;
+  for (const auto &old_tuple : buffered_tuples) {
     std::vector<Value> new_values;
     new_values.reserve(plan_->target_expressions_.size());
     for (const auto &expr : plan_->target_expressions_) {
@@ -87,24 +94,74 @@ auto UpdateExecutor::Next(std::vector<bustub::Tuple> *tuple_batch, std::vector<b
     }
     Tuple new_tuple{new_values, &table_info_->schema_};
 
-    // 3. 以 MVCC 方式写回：冲突检查 → 生成/合并 UndoLog → 换临时时间戳 → 记写集合
-    //    有写写冲突时本事务被标记为 TAINTED，抛异常让整条 SQL 语句失败
-    if (!Modify(txn_mgr, txn, table_info_, rid, new_tuple)) {
-      txn->SetTainted();
-      throw ExecutionException("write-write conflict detected in update");
+    if (pk_index != nullptr && !pk_updated) {
+      for (const auto col_idx : pk_index->index_->GetKeyAttrs()) {
+        if (!old_tuple.GetValue(&table_info_->schema_, col_idx)
+                 .CompareExactlyEquals(new_tuple.GetValue(&table_info_->schema_, col_idx))) {
+          pk_updated = true;
+          break;
+        }
+      }
+    }
+    new_tuples.push_back(std::move(new_tuple));
+  }
+
+  int32_t updated_count = 0;
+  if (!pk_updated) {
+    // 3a. 主键未变（或无主键索引）：直接原地 MVCC 修改，不动主键索引
+    for (size_t i = 0; i < buffered_tuples.size(); ++i) {
+      const auto &old_tuple = buffered_tuples[i];
+      const auto &new_tuple = new_tuples[i];
+      const auto &rid = buffered_rids[i];
+
+      if (!Modify(txn_mgr, txn, table_info_, rid, new_tuple)) {
+        txn->SetTainted();
+        throw ExecutionException("write-write conflict detected in update");
+      }
+
+      for (const auto &index_info : indexes) {
+        if (index_info->is_primary_key_) {
+          continue;
+        }
+        auto old_key =
+            old_tuple.KeyFromTuple(table_info_->schema_, index_info->key_schema_, index_info->index_->GetKeyAttrs());
+        index_info->index_->DeleteEntry(old_key, rid, txn);
+
+        auto new_key =
+            new_tuple.KeyFromTuple(table_info_->schema_, index_info->key_schema_, index_info->index_->GetKeyAttrs());
+        index_info->index_->InsertEntry(new_key, rid, txn);
+      }
+      ++updated_count;
+    }
+  } else {
+    // 3b. 主键发生变化：两阶段执行——先批量逻辑删除所有旧行，再批量按新主键插回
+    for (size_t i = 0; i < buffered_tuples.size(); ++i) {
+      const auto &old_tuple = buffered_tuples[i];
+      const auto &rid = buffered_rids[i];
+
+      if (!Modify(txn_mgr, txn, table_info_, rid, std::nullopt)) {
+        txn->SetTainted();
+        throw ExecutionException("write-write conflict detected in primary key update delete phase");
+      }
+
+      for (const auto &index_info : indexes) {
+        if (index_info->is_primary_key_) {
+          continue;
+        }
+        auto old_key =
+            old_tuple.KeyFromTuple(table_info_->schema_, index_info->key_schema_, index_info->index_->GetKeyAttrs());
+        index_info->index_->DeleteEntry(old_key, rid, txn);
+      }
     }
 
-    // 4. 同步索引：摘掉旧键，把指向同一个 RID 的新键插进去
-    for (const auto &index_info : indexes) {
-      auto old_key =
-          old_tuple.KeyFromTuple(table_info_->schema_, index_info->key_schema_, index_info->index_->GetKeyAttrs());
-      index_info->index_->DeleteEntry(old_key, rid, txn);
-
-      auto new_key =
-          new_tuple.KeyFromTuple(table_info_->schema_, index_info->key_schema_, index_info->index_->GetKeyAttrs());
-      index_info->index_->InsertEntry(new_key, rid, txn);
+    for (const auto &new_tuple : new_tuples) {
+      auto new_rid = InsertTupleWithIndex(txn_mgr, txn, table_info_, indexes, new_tuple);
+      if (!new_rid.has_value()) {
+        txn->SetTainted();
+        throw ExecutionException("primary key conflict detected in update insert phase");
+      }
+      ++updated_count;
     }
-    ++updated_count;
   }
 
   tuple_batch->emplace_back(std::vector<Value>{ValueFactory::GetIntegerValue(updated_count)}, &GetOutputSchema());

@@ -14,6 +14,8 @@
 #include <utility>
 
 #include "common/exception.h"
+#include "concurrency/transaction_manager.h"
+#include "execution/execution_common.h"
 #include "execution/executors/index_scan_executor.h"
 
 namespace bustub {
@@ -77,20 +79,32 @@ auto IndexScanExecutor::Next(std::vector<bustub::Tuple> *tuple_batch, std::vecto
   tuple_batch->clear();
   rid_batch->clear();
 
+  auto *txn = exec_ctx_->GetTransaction();
+  auto *txn_mgr = exec_ctx_->GetTransactionManager();
+  auto *table_heap = table_info_->table_.get();
+
   while (rid_idx_ < rids_.size() && tuple_batch->size() < batch_size) {
     auto rid = rids_[rid_idx_++];
-    auto [meta, tuple] = table_info_->table_->GetTuple(rid);
-    if (meta.is_deleted_) {
+    auto [meta, tuple, undo_link] = GetTupleAndUndoLink(txn_mgr, table_heap, rid);
+
+    auto undo_logs = CollectUndoLogs(rid, meta, tuple, undo_link, txn, txn_mgr);
+    if (!undo_logs.has_value()) {
       continue;
     }
+
+    auto reconstructed = ReconstructTuple(&GetOutputSchema(), tuple, meta, *undo_logs);
+    if (!reconstructed.has_value()) {
+      continue;
+    }
+
     if (plan_->filter_predicate_ != nullptr) {
-      auto val = plan_->filter_predicate_->Evaluate(&tuple, GetOutputSchema());
+      auto val = plan_->filter_predicate_->Evaluate(&(*reconstructed), GetOutputSchema());
       if (val.IsNull() || !val.GetAs<bool>()) {
         continue;
       }
     }
 
-    tuple_batch->push_back(std::move(tuple));
+    tuple_batch->push_back(std::move(*reconstructed));
     rid_batch->push_back(rid);
   }
 

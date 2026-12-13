@@ -348,6 +348,81 @@ auto Modify(TransactionManager *txn_mgr, Transaction *txn, const TableInfo *tabl
   return true;
 }
 
+auto InsertTupleWithIndex(TransactionManager *txn_mgr, Transaction *txn, const TableInfo *table_info,
+                          const std::vector<std::shared_ptr<IndexInfo>> &indexes, const Tuple &tuple)
+    -> std::optional<RID> {
+  auto *table_heap = table_info->table_.get();
+  const auto &schema = table_info->schema_;
+
+  // 1. 查找主键索引（每张表最多只有一个 is_primary_key_ 索引）
+  std::shared_ptr<IndexInfo> pk_index;
+  for (const auto &index_info : indexes) {
+    if (index_info->is_primary_key_) {
+      pk_index = index_info;
+      break;
+    }
+  }
+
+  // 2. 有主键索引时，先查该主键是否已存在
+  if (pk_index != nullptr) {
+    auto pk_key = tuple.KeyFromTuple(schema, pk_index->key_schema_, pk_index->index_->GetKeyAttrs());
+    std::vector<RID> matched_rids;
+    pk_index->index_->ScanKey(pk_key, &matched_rids, txn);
+
+    if (!matched_rids.empty()) {
+      const auto existing_rid = matched_rids[0];
+      auto [meta, base_tuple, undo_link] = GetTupleAndUndoLink(txn_mgr, table_heap, existing_rid);
+      // 2a. 主键对应的行还活着 → 违反唯一性约束
+      if (!meta.is_deleted_) {
+        return std::nullopt;
+      }
+      // 2b. 主键对应的行已被删除 → 原地复用旧 RID 复活（含写写冲突检查与删除态 UndoLog 维护）
+      if (!Modify(txn_mgr, txn, table_info, existing_rid, tuple)) {
+        return std::nullopt;
+      }
+      for (const auto &index_info : indexes) {
+        if (index_info->is_primary_key_) {
+          continue;
+        }
+        auto key = tuple.KeyFromTuple(schema, index_info->key_schema_, index_info->index_->GetKeyAttrs());
+        index_info->index_->InsertEntry(key, existing_rid, txn);
+      }
+      return existing_rid;
+    }
+
+    // 2c. 主键不在索引中：先插堆表再插主键索引；若并发插入撞键（InsertEntry 返回 false）则判冲突
+    auto new_rid = table_heap->InsertTuple(TupleMeta{txn->GetTransactionTempTs(), false}, tuple);
+    if (!new_rid.has_value()) {
+      return std::nullopt;
+    }
+    txn->AppendWriteSet(table_info->oid_, *new_rid);
+
+    if (!pk_index->index_->InsertEntry(pk_key, *new_rid, txn)) {
+      return std::nullopt;
+    }
+    for (const auto &index_info : indexes) {
+      if (index_info->is_primary_key_) {
+        continue;
+      }
+      auto key = tuple.KeyFromTuple(schema, index_info->key_schema_, index_info->index_->GetKeyAttrs());
+      index_info->index_->InsertEntry(key, *new_rid, txn);
+    }
+    return new_rid;
+  }
+
+  // 3. 无主键索引：直接插堆表并同步普通二级索引
+  auto new_rid = table_heap->InsertTuple(TupleMeta{txn->GetTransactionTempTs(), false}, tuple);
+  if (!new_rid.has_value()) {
+    return std::nullopt;
+  }
+  txn->AppendWriteSet(table_info->oid_, *new_rid);
+  for (const auto &index_info : indexes) {
+    auto key = tuple.KeyFromTuple(schema, index_info->key_schema_, index_info->index_->GetKeyAttrs());
+    index_info->index_->InsertEntry(key, *new_rid, txn);
+  }
+  return new_rid;
+}
+
 void TxnMgrDbg(const std::string &info, TransactionManager *txn_mgr, const TableInfo *table_info,
                TableHeap *table_heap) {
   // 日志打印一律输出到 stderr

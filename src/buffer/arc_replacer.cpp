@@ -140,10 +140,11 @@ void ArcReplacer::RecordAccess(frame_id_t frame_id, page_id_t page_id, [[maybe_u
     st->alive_it_ = mfu_.insert(mfu_.begin(), frame_id);
     alive_map_[frame_id] = st;
   } else {
-    if (mru_.size() + mru_ghost_.size() == replacer_size_) {
+    if (!mru_ghost_.empty() && mru_.size() + mru_ghost_.size() == replacer_size_) {
       ghost_map_.erase(mru_ghost_.back());  // 删 map
       mru_ghost_.pop_back();
-    } else if (mru_.size() + mru_ghost_.size() + mfu_.size() + mfu_ghost_.size() == replacer_size_ + replacer_size_) {
+    } else if (!mfu_ghost_.empty() &&
+               mru_.size() + mru_ghost_.size() + mfu_.size() + mfu_ghost_.size() == replacer_size_ + replacer_size_) {
       ghost_map_.erase(mfu_ghost_.back());  // 删 map
       mfu_ghost_.pop_back();
     }

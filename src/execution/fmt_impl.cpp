@@ -25,7 +25,6 @@
 #include "execution/plans/limit_plan.h"
 #include "execution/plans/projection_plan.h"
 #include "execution/plans/sort_plan.h"
-#include "execution/plans/topn_plan.h"
 
 namespace bustub {
 
@@ -90,9 +89,5 @@ auto SortPlanNode::PlanNodeToString() const -> std::string {
 }
 
 auto LimitPlanNode::PlanNodeToString() const -> std::string { return fmt::format("Limit {{ limit={} }}", limit_); }
-
-auto TopNPlanNode::PlanNodeToString() const -> std::string {
-  return fmt::format("TopN {{ n={}, order_bys={}}}", n_, order_bys_);
-}
 
 }  // namespace bustub

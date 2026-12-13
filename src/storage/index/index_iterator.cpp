@@ -73,8 +73,10 @@ auto INDEXITERATOR_TYPE::operator*() -> std::pair<const KeyType &, const ValueTy
 
 FULL_INDEX_TEMPLATE_ARGUMENTS
 auto INDEXITERATOR_TYPE::operator++() -> INDEXITERATOR_TYPE & {
-  index_++;
-  AdvanceToValid();
+  if (guard_.has_value()) {
+    index_++;
+    AdvanceToValid();
+  }
   return *this;
 }
 

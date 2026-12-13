@@ -11,7 +11,6 @@ add_library(
         optimizer_custom_rules.cpp
         optimizer_internal.cpp
         order_by_index_scan.cpp
-        sort_limit_as_topn.cpp
         seqscan_as_indexscan.cpp
         column_pruning.cpp)
 

@@ -51,9 +51,9 @@ make format && make check-format && make check-lint
 
 | Lab | 主题 | 主要文件 | 测试 |
 | --- | --- | --- | --- |
-| P0 | Count-min Sketch / SkipList | `src/primer/count_min_sketch.cpp`、`src/include/primer/count_min_sketch.h`、`src/primer/skiplist.cpp` | `test/primer/*` |
-| P1 | Buffer Pool | `src/buffer/{arc_replacer,lru_k_replacer,buffer_pool_manager}.cpp`、`src/storage/disk/disk_scheduler.cpp`、`src/storage/page/page_guard.cpp` | `test/buffer/*`、`test/storage/{disk_scheduler,page_guard}_test.cpp` |
-| P2 | B+Tree | `src/storage/page/b_plus_tree_*.cpp`、`src/storage/index/{b_plus_tree,index_iterator}.cpp`、`src/container/disk/hash/disk_extendible_hash_table.cpp` | `test/storage/b_plus_tree_*`、`test/container/disk/hash/*` |
+| P0 | Count-Min Sketch | `src/primer/count_min_sketch.cpp`、`src/include/primer/count_min_sketch.h` | `test/primer/*` |
+| P1 | Buffer Pool | `src/buffer/{arc_replacer,buffer_pool_manager}.cpp`、`src/storage/disk/disk_scheduler.cpp`、`src/storage/page/page_guard.cpp` | `test/buffer/*`、`test/storage/{disk_scheduler,page_guard}_test.cpp` |
+| P2 | B+Tree | `src/storage/page/b_plus_tree_*.cpp`、`src/storage/index/{b_plus_tree,index_iterator}.cpp` | `test/storage/b_plus_tree_*` |
 | P3 | Query Execution | `src/execution/*_executor.cpp`、`src/execution/execution_common.cpp`、`src/optimizer/seqscan_as_indexscan.cpp` | `test/sql/p3.*.slt` |
 | P4 | Concurrency Control | `src/concurrency/{transaction_manager,watermark}.cpp`、`src/include/execution/execution_common.h` | `test/concurrency/*.disabled` |
 

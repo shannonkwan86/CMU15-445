@@ -49,8 +49,9 @@ auto Optimizer::OptimizeOrderByAsIndexScan(const AbstractPlanNodeRef &plan) -> A
 
     std::vector<uint32_t> order_by_column_ids;
     for (const auto &[order_type, order_null, expr] : order_bys) {
-      // Order type is asc or default
-      if (order_type != OrderByType::ASC && order_type != OrderByType::DEFAULT) {
+      // The forward index traversal is ascending with NULLS FIRST.
+      if ((order_type != OrderByType::ASC && order_type != OrderByType::DEFAULT) ||
+          order_null == OrderByNullType::NULLS_LAST) {
         return optimized_plan;
       }
 
@@ -74,9 +75,10 @@ auto Optimizer::OptimizeOrderByAsIndexScan(const AbstractPlanNodeRef &plan) -> A
 
       for (const auto &index : indices) {
         const auto &columns = index->index_->GetKeyAttrs();
-        if (order_by_column_ids == columns) {
+        if (order_by_column_ids == columns &&
+            dynamic_cast<const BPlusTreeIndexForTwoIntegerColumn *>(index->index_.get()) != nullptr) {
           return std::make_shared<IndexScanPlanNode>(optimized_plan->output_schema_, table_info->oid_,
-                                                     index->index_oid_);
+                                                     index->index_oid_, seq_scan.filter_predicate_);
         }
       }
     }

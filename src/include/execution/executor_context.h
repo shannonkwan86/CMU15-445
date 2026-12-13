@@ -22,7 +22,6 @@
 #include "concurrency/transaction.h"
 #include "execution/check_options.h"
 #include "execution/executors/abstract_executor.h"
-#include "storage/page/tmp_tuple_page.h"
 
 namespace bustub {
 class AbstractExecutor;

@@ -355,7 +355,7 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value) -> bool 
  * @param key 输入的键
  */
 FULL_INDEX_TEMPLATE_ARGUMENTS
-void BPLUSTREE_TYPE::FixUnderflow(InternalPage *parent, WritePageGuard &&cur_guard) {
+void BPLUSTREE_TYPE::FixUnderflow(InternalPage *parent, WritePageGuard cur_guard) {
   if (parent->GetSize() < 2) {
     return;  // 没有兄弟可借可合，交给上层继续向上收敛
   }
@@ -385,7 +385,7 @@ void BPLUSTREE_TYPE::FixUnderflow(InternalPage *parent, WritePageGuard &&cur_gua
     auto cur_leaf = cur_guard.AsMut<LeafPage>();
     auto sib_leaf = sib_guard.AsMut<LeafPage>();
 
-    if (sib_leaf->GetSize() > sib_leaf->GetMinSize()) {
+    while (cur_leaf->GetSize() < cur_leaf->GetMinSize() && sib_leaf->GetSize() > sib_leaf->GetMinSize()) {
       if (cur_is_left) {
         sib_leaf->MoveFirstToEndOf(cur_leaf);
         parent->SetKeyAt(sib_index, sib_leaf->KeyAt(0));
@@ -393,10 +393,9 @@ void BPLUSTREE_TYPE::FixUnderflow(InternalPage *parent, WritePageGuard &&cur_gua
         sib_leaf->MoveLastToFrontOf(cur_leaf);
         parent->SetKeyAt(index, cur_leaf->KeyAt(0));
       }
-      if (cur_leaf->GetSize() >= cur_leaf->GetMinSize()) {
-        return;
-      }
-      // 借位时若应用了墓碑导致仍然不够，落到下面的合并
+    }
+    if (cur_leaf->GetSize() >= cur_leaf->GetMinSize()) {
+      return;
     }
 
     if (cur_leaf->GetSize() + sib_leaf->GetSize() > cur_leaf->GetMaxSize()) {
@@ -407,10 +406,14 @@ void BPLUSTREE_TYPE::FixUnderflow(InternalPage *parent, WritePageGuard &&cur_gua
       sib_leaf->MoveAllTo(cur_leaf);
       cur_leaf->SetNextPageId(sib_leaf->GetNextPageId());
       parent->RemoveAt(sib_index);
+      sib_guard.Drop();
+      bpm_->DeletePage(sib_id);
     } else {
       cur_leaf->MoveAllTo(sib_leaf);
       sib_leaf->SetNextPageId(cur_leaf->GetNextPageId());
       parent->RemoveAt(index);
+      cur_guard.Drop();
+      bpm_->DeletePage(cur_id);
     }
     return;
   }
@@ -439,10 +442,66 @@ void BPLUSTREE_TYPE::FixUnderflow(InternalPage *parent, WritePageGuard &&cur_gua
     KeyType sep = parent->KeyAt(sib_index);
     sib_int->MoveAllTo(cur_int, sep);
     parent->RemoveAt(sib_index);
+    sib_guard.Drop();
+    bpm_->DeletePage(sib_id);
   } else {
     KeyType sep = parent->KeyAt(index);
     cur_int->MoveAllTo(sib_int, sep);
     parent->RemoveAt(index);
+    cur_guard.Drop();
+    bpm_->DeletePage(cur_id);
+  }
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+void BPLUSTREE_TYPE::PruneEmptyBranch(BPlusTreeHeaderPage *header, std::deque<WritePageGuard> path,
+                                      WritePageGuard leaf_guard) {
+  const auto empty_leaf_id = leaf_guard.GetPageId();
+  const auto next_leaf_id = leaf_guard.As<LeafPage>()->GetNextPageId();
+  // 朝左找前驱前先放掉本叶的锁，允许迭代器按从左到右的顺序继续扫描。
+  leaf_guard.Drop();
+
+  auto child_id = empty_leaf_id;
+  for (auto iter = path.rbegin(); iter != path.rend(); ++iter) {
+    const auto *parent = iter->As<InternalPage>();
+    const auto index = parent->ValueIndex(child_id);
+    if (index > 0) {
+      // 最近的左子树的最右叶子就是要改链的前驱。
+      WritePageGuard predecessor = bpm_->WritePage(parent->ValueAt(index - 1));
+      while (!predecessor.As<BPlusTreePage>()->IsLeafPage()) {
+        const auto *internal = predecessor.As<InternalPage>();
+        predecessor = bpm_->WritePage(internal->ValueAt(internal->GetSize() - 1));
+      }
+      predecessor.AsMut<LeafPage>()->SetNextPageId(next_leaf_id);
+      // 等待此前从前驱进入空叶的迭代器退出，再回收空叶。
+      leaf_guard = bpm_->WritePage(empty_leaf_id);
+      break;
+    }
+    child_id = iter->GetPageId();
+  }
+
+  // 内部页最大容量为 2 时，单孩子的非根节点是合法的。摘除整个空分支。
+  std::vector<page_id_t> retired_pages{empty_leaf_id};
+  while (!path.empty() && path.back().As<InternalPage>()->GetSize() == 1) {
+    retired_pages.push_back(path.back().GetPageId());
+    path.pop_back();
+  }
+  if (path.empty()) {
+    header->root_page_id_ = INVALID_PAGE_ID;
+  } else {
+    auto *parent = path.back().AsMut<InternalPage>();
+    parent->RemoveAt(parent->ValueIndex(retired_pages.back()));
+    if (path.size() == 1 && parent->GetSize() == 1) {
+      header->root_page_id_ = parent->ValueAt(0);
+      retired_pages.push_back(path.back().GetPageId());
+      path.pop_back();
+    }
+  }
+  for (const auto page_id : retired_pages) {
+    if (page_id == empty_leaf_id) {
+      leaf_guard.Drop();
+    }
+    bpm_->DeletePage(page_id);
   }
 }
 
@@ -567,6 +626,11 @@ void BPLUSTREE_TYPE::RemoveSlow(const KeyType &key) {
     return;  // 键不存在或已被墓碑标记，什么都没改
   }
 
+  if (leaf->GetSize() == 0 && !path.empty() && path.back().As<InternalPage>()->GetSize() == 1) {
+    PruneEmptyBranch(header, std::move(path), std::move(guard));
+    return;
+  }
+
   if (leaf->GetSize() >= leaf->GetMinSize()) {
     return;
   }
@@ -583,6 +647,9 @@ void BPLUSTREE_TYPE::RemoveSlow(const KeyType &key) {
       // parent 就是根：内部页只剩一个孩子就降级
       if (parent->GetSize() == 1) {
         header->root_page_id_ = parent->ValueAt(0);
+        const auto old_root_id = parent_guard.GetPageId();
+        parent_guard.Drop();
+        bpm_->DeletePage(old_root_id);
       }
       return;
     }
@@ -593,18 +660,11 @@ void BPLUSTREE_TYPE::RemoveSlow(const KeyType &key) {
     guard = std::move(parent_guard);
   }
 
-  // 路径已空，guard 持有根
-  auto root_page = guard.AsMut<BPlusTreePage>();
-  if (root_page->IsLeafPage()) {
-    auto root_leaf = guard.AsMut<LeafPage>();
-    if (root_leaf->GetSize() == 0) {
-      header->root_page_id_ = INVALID_PAGE_ID;
-    }
-  } else {
-    auto root_internal = guard.AsMut<InternalPage>();
-    if (root_internal->GetSize() == 1) {
-      header->root_page_id_ = root_internal->ValueAt(0);
-    }
+  // 此时没有访问过内部页，guard 持有根叶子。
+  if (leaf->GetSize() == 0) {
+    header->root_page_id_ = INVALID_PAGE_ID;
+    guard.Drop();
+    bpm_->DeletePage(root_id);
   }
 }
 

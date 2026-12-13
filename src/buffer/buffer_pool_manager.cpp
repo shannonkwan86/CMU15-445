@@ -106,21 +106,18 @@ BufferPoolManager::~BufferPoolManager() = default;
 auto BufferPoolManager::Size() const -> size_t { return num_frames_; }
 
 /**
- * @brief 取一个可用的 frame，把它的 `pin_count_` 置 1 作为占位。
+ * @brief 取一个可用的 frame。
  *
- * 返回时帧处于 `EMPTY` 状态、`pin_count_ == 1`、不在 `page_table_` 里。
+ * 返回时帧处于 `EMPTY` 状态，且不在页表、空闲列表和替换器里。
  * 如果这个帧是从替换器淘汰来的，脏页的写回已经在本函数内部**在锁外**完成。
  *
- * **调用者不得持有 `bpm_latch_`。** 本函数内部自行加锁，返回时已释放。
+ * 调用者持有 `bpm_latch_`。函数在磁盘 I/O 期间释放锁，返回前重新获取。
  */
-auto BufferPoolManager::AcquireUsableFrame() -> std::optional<frame_id_t> {
-  std::unique_lock lock(*bpm_latch_);
-
+auto BufferPoolManager::AcquireUsableFrame(std::unique_lock<std::mutex> *lock) -> std::optional<frame_id_t> {
   // 情况 1：还有空闲帧，直接拿走。空闲帧不在页表、不在替换器里，没人能看见它。
   if (!free_frames_.empty()) {
     auto fid = free_frames_.back();
     free_frames_.pop_back();
-    frames_[fid]->pin_count_ = 1;  // 占位：I/O 期间不许别人动它
     return fid;
   }
 
@@ -135,23 +132,22 @@ auto BufferPoolManager::AcquireUsableFrame() -> std::optional<frame_id_t> {
   auto frame = frames_[fid];
   auto old_pid = frame->page_id_.value();
 
-  // 占位 + 标记「正在写回」。
+  // 标记「正在写回」。
   // 注意：此时页表里旧页的映射**必须保留**。若提前摘掉，别的线程访问旧页会重新从磁盘
   // 加载，而磁盘上还是旧版本 —— 等于丢更新。他们应该看到 `FLUSHING` 然后睡等。
-  frame->pin_count_ = 1;
   frame->state_ = FrameState::FLUSHING;
   const bool need_flush = frame->is_dirty_;
 
-  lock.unlock();
   if (need_flush) {
+    lock->unlock();
     auto promise = disk_scheduler_->CreatePromise();
     auto future = promise.get_future();
     std::vector<DiskRequest> requests;
     requests.push_back({true, frame->GetDataMut(), old_pid, std::move(promise)});
     disk_scheduler_->Schedule(requests);
     future.get();
+    lock->lock();
   }
-  lock.lock();
 
   // 收尾：现在才摘映射、清脏、把帧变回 `EMPTY`。
   page_table_.erase(old_pid);
@@ -161,21 +157,7 @@ auto BufferPoolManager::AcquireUsableFrame() -> std::optional<frame_id_t> {
   // 唤醒在等旧页的人：他们醒来会重查页表，发现已经不在内存，于是从磁盘重新加载。
   cv_.notify_all();
 
-  // `pin_count_` 保持 1，作为调用者的占位。
   return fid;
-}
-
-/**
- * @brief 把一个未被使用的帧还回 `free_frames_`。
- *
- * 用于「取到帧之后发现目标页已被别人加载」的路径。
- */
-void BufferPoolManager::ReleaseUsableFrame(frame_id_t frame_id) {
-  auto frame = frames_[frame_id];
-  frame->pin_count_ = 0;
-  frame->state_ = FrameState::EMPTY;
-  frame->page_id_ = std::nullopt;
-  free_frames_.push_back(frame_id);
 }
 
 /**
@@ -218,24 +200,21 @@ auto BufferPoolManager::FetchFrame(page_id_t page_id, AccessType access_type) ->
       return frame;
     }
 
-    // ── ② 未命中：取一个可用 frame（可能要先写回脏页，所以必须在锁外做）──
-    lock.unlock();
-    auto fid_opt = AcquireUsableFrame();
-    lock.lock();
+    // ── ② 未命中：先登记正在申请 frame，再处理可能需要释放锁的驱逐 I/O ──
+    if (!pending_loads_.insert(page_id).second) {
+      cv_.wait(lock, [this, page_id] { return pending_loads_.count(page_id) == 0; });
+      continue;
+    }
 
+    auto fid_opt = AcquireUsableFrame(&lock);
+    pending_loads_.erase(page_id);
     if (!fid_opt.has_value()) {
+      cv_.notify_all();
       return nullptr;  // 内存耗尽
     }
 
     auto fid = fid_opt.value();
     auto frame = frames_[fid];
-
-    // 取帧的过程中放过锁，别的线程可能已经把这一页加载好了。必须重查，
-    // 否则同一页会被登记两次（两份副本 + 页表被覆盖 + 孤儿帧）。
-    if (page_table_.find(page_id) != page_table_.end()) {
-      ReleaseUsableFrame(fid);
-      continue;
-    }
 
     // ── ③ 放锁之前先登记：映射 + `LOADING` + pin 占位 ──────────
     page_table_[page_id] = fid;
@@ -295,26 +274,37 @@ auto BufferPoolManager::NewPage() -> page_id_t { return next_page_id_.fetch_add(
  * @return 页存在但删不掉时返回 `false`；页本来不存在、或删除成功时返回 `true`。
  */
 auto BufferPoolManager::DeletePage(page_id_t page_id) -> bool {
-  std::scoped_lock lock(*bpm_latch_);
-  auto it = page_table_.find(page_id);
+  std::unique_lock lock(*bpm_latch_);
+  for (;;) {
+    if (pending_loads_.count(page_id) != 0) {
+      cv_.wait(lock, [this, page_id] { return pending_loads_.count(page_id) == 0; });
+    }
 
-  if (it == page_table_.end()) {
+    auto it = page_table_.find(page_id);
+    if (it == page_table_.end()) {
+      disk_scheduler_->DeallocatePage(page_id);
+      return true;
+    }
+
+    const auto fid = it->second;
+    auto &frame = frames_[fid];
+    if (frame->state_ == FrameState::FLUSHING) {
+      // 等驱逐写盘完成，避免磁盘页在删除后又被写回。
+      cv_.wait(lock);
+      continue;
+    }
+    if (frame->pin_count_ > 0) {
+      return false;
+    }
+
+    page_table_.erase(it);
+    replacer_->SetEvictable(fid, true);
+    replacer_->Remove(fid);
+    frame->Reset();
+    free_frames_.push_back(fid);
     disk_scheduler_->DeallocatePage(page_id);
     return true;
   }
-
-  auto fid = it->second;
-  if (frames_[fid]->pin_count_.load() > 0) {
-    return false;
-  }
-
-  page_table_.erase(page_id);
-  replacer_->SetEvictable(fid, true);
-  replacer_->Remove(fid);
-  frames_[fid]->Reset();
-  free_frames_.push_back(fid);
-  disk_scheduler_->DeallocatePage(page_id);
-  return true;
 }
 
 /**
@@ -445,11 +435,11 @@ auto BufferPoolManager::ReadPage(page_id_t page_id, AccessType access_type) -> R
 }
 
 /**
- * @brief 把一个 frame 的数据写回磁盘，并在写完后清除脏标记。
+ * @brief 清除脏标记并把一个 frame 的数据写回磁盘。
  *
  * 如果 frame 不脏，则什么也不做。
  *
- * **调用者必须已经持有 `bpm_latch_`。**
+ * 调用者必须持有 `bpm_latch_` 并确保写回期间页内容不会被修改。
  */
 void BufferPoolManager::FlushFrameLocked(const std::shared_ptr<FrameHeader> &frame, page_id_t page_id) {
   if (!frame->is_dirty_) {
@@ -461,10 +451,16 @@ void BufferPoolManager::FlushFrameLocked(const std::shared_ptr<FrameHeader> &fra
 
   std::vector<DiskRequest> requests;
   requests.push_back({true, frame->GetDataMut(), page_id, std::move(promise)});
-  disk_scheduler_->Schedule(requests);
 
-  future.get();
+  // 在提交写盘请求前清脏，保留此后设置的脏标记。
   frame->is_dirty_ = false;
+  try {
+    disk_scheduler_->Schedule(requests);
+    future.get();
+  } catch (...) {
+    frame->is_dirty_ = true;
+    throw;
+  }
 }
 
 /**
@@ -472,7 +468,7 @@ void BufferPoolManager::FlushFrameLocked(const std::shared_ptr<FrameHeader> &fra
  *
  * 如果页被修改过，本函数会把它的数据写到磁盘上。如果给定的页不在内存里，本函数返回 `false`。
  *
- * 本函数里**不应该**给页加锁。也就是说，你要仔细考虑什么时候去翻转 `is_dirty_` 标志位。
+ * 本函数不取页锁，调用者必须确保写回期间页内容不会被修改。
  *
  * ### 实现
  *
@@ -552,34 +548,24 @@ auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool {
   }
 
   // ── ② 拿页的写锁，保证写回的是一份稳定快照 ──────────────────
-  // 注意锁顺序：先页锁、再 `bpm_latch_`（与 `PageGuard::Drop` 一致），
-  // 绝不反过来。拿页锁时不能持有 `bpm_latch_`，否则两边互等。
-  std::scoped_lock page_lock(frame->rwlatch_);
+  std::unique_lock page_lock(frame->rwlatch_);
 
   // 拿到页锁之后重新读一次脏标记：上面那次 pin 到这次拿到页锁之间，
   // 可能有写者已经改过这个页并把它置脏了。
-  bool dirty = false;
-  {
-    std::scoped_lock lock(*bpm_latch_);
-    dirty = frame->is_dirty_;
-  }
-
-  // ── ③ 锁外写回 ──────────────────────────────────────────
-  if (dirty) {
+  if (frame->is_dirty_) {
     auto promise = disk_scheduler_->CreatePromise();
     auto future = promise.get_future();
     std::vector<DiskRequest> requests;
     requests.push_back({true, frame->GetDataMut(), page_id, std::move(promise)});
     disk_scheduler_->Schedule(requests);
     future.get();
+    frame->is_dirty_ = false;
   }
 
-  // ── ④ 锁内收尾：清脏 + 减 pin ─────────────────────────────
+  // 先释放页锁，再减 pin，确保 frame 可被淘汰前已释放全部页访问权。
+  page_lock.unlock();
   {
     std::scoped_lock lock(*bpm_latch_);
-    if (dirty) {
-      frame->is_dirty_ = false;
-    }
     frame->pin_count_--;
     if (frame->pin_count_ == 0) {
       replacer_->SetEvictable(fid, true);
@@ -592,7 +578,7 @@ auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool {
 /**
  * @brief **不安全地**把内存里所有页数据都写回磁盘。
  *
- * 本函数里**不应该**给页加锁。也就是说，你要仔细考虑什么时候去翻转 `is_dirty_` 标志位。
+ * 本函数不取页锁，调用者必须确保写回期间各页内容不会被修改。
  *
  * ### 实现
  *

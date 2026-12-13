@@ -119,18 +119,6 @@ auto ProcessExtraOptions(const std::string &sql, bustub::BusTubInstance &instanc
           fmt::print("HashJoin should appear exactly thrice\n");
           return false;
         }
-      } else if (opt == "ensure:topn") {
-        if (!bustub::StringUtil::Contains(result.str(), "TopN")) {
-          fmt::print("TopN not found\n");
-          return false;
-        }
-        check_options->check_options_set_.emplace(bustub::CheckOption::ENABLE_TOPN_CHECK);
-      } else if (opt == "ensure:topn*2") {
-        if (bustub::StringUtil::Split(result.str(), "TopN").size() != 3) {
-          fmt::print("TopN should appear exactly twice\n");
-          return false;
-        }
-        check_options->check_options_set_.emplace(bustub::CheckOption::ENABLE_TOPN_CHECK);
       } else if (opt == "ensure:index_join") {
         if (!bustub::StringUtil::Contains(result.str(), "NestedIndexJoin")) {
           fmt::print("NestedIndexJoin not found\n");

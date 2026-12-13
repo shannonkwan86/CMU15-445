@@ -30,9 +30,6 @@
 #include "execution/executors/nested_loop_join_executor.h"
 #include "execution/executors/projection_executor.h"
 #include "execution/executors/seq_scan_executor.h"
-#include "execution/executors/topn_check_executor.h"
-#include "execution/executors/topn_executor.h"
-#include "execution/executors/topn_per_group_executor.h"
 #include "execution/executors/update_executor.h"
 #include "execution/executors/values_executor.h"
 #include "execution/executors/window_function_executor.h"
@@ -40,8 +37,6 @@
 #include "execution/plans/mock_scan_plan.h"
 #include "execution/plans/projection_plan.h"
 #include "execution/plans/sort_plan.h"
-#include "execution/plans/topn_per_group_plan.h"
-#include "execution/plans/topn_plan.h"
 #include "execution/plans/values_plan.h"
 #include "execution/plans/window_plan.h"
 
@@ -172,26 +167,6 @@ auto ExecutorFactory::CreateExecutor(ExecutorContext *exec_ctx, const AbstractPl
       const auto *sort_plan = dynamic_cast<const SortPlanNode *>(plan.get());
       auto child = ExecutorFactory::CreateExecutor(exec_ctx, sort_plan->GetChildPlan());
       return std::make_unique<ExternalMergeSortExecutor<2>>(exec_ctx, sort_plan, std::move(child));
-    }
-
-      // Create a new topN executor
-    case PlanType::TopN: {
-      const auto *topn_plan = dynamic_cast<const TopNPlanNode *>(plan.get());
-      auto child = ExecutorFactory::CreateExecutor(exec_ctx, topn_plan->GetChildPlan());
-      if (check_options_set.find(CheckOption::ENABLE_TOPN_CHECK) != check_options_set.end()) {
-        auto topn_executor = std::make_unique<TopNExecutor>(exec_ctx, topn_plan, nullptr);
-        auto check = std::make_unique<TopNCheckExecutor>(exec_ctx, topn_plan, std::move(child), topn_executor.get());
-        topn_executor->SetChildExecutor(std::move(check));
-        return topn_executor;
-      }
-      return std::make_unique<TopNExecutor>(exec_ctx, topn_plan, std::move(child));
-    }
-
-      // Create a new groupTopN executor
-    case PlanType::TopNPerGroup: {
-      const auto *group_topn_plan = dynamic_cast<const TopNPerGroupPlanNode *>(plan.get());
-      auto child = ExecutorFactory::CreateExecutor(exec_ctx, group_topn_plan->GetChildPlan());
-      return std::make_unique<TopNPerGroupExecutor>(exec_ctx, group_topn_plan, std::move(child));
     }
 
     default:

@@ -33,7 +33,6 @@ namespace bustub {
 
 enum class CheckOption : uint8_t {
   ENABLE_NLJ_CHECK = 0,
-  ENABLE_TOPN_CHECK = 1,
 };
 
 /**

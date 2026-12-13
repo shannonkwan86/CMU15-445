@@ -51,6 +51,10 @@ auto ExtractEquiJoinKeys(const AbstractExpressionRef &expr, std::vector<Abstract
     if (left_col == nullptr || right_col == nullptr) {
       return false;
     }
+    // 不同类型的值可能比较相等，但它们的哈希值不一定相同。
+    if (left_col->GetReturnType().GetType() != right_col->GetReturnType().GetType()) {
+      return false;
+    }
 
     if (left_col->GetTupleIdx() == 0 && right_col->GetTupleIdx() == 1) {
       left_key_exprs->push_back(

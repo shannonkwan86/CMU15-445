@@ -42,6 +42,13 @@ TEST(TxnScanTest, DISABLED_TupleReconstructTest) {  // NOLINT
       ASSERT_TRUE(tuple.has_value());
       VerifyTuple(schema.get(), *tuple, {Int(1), Double(2), Bool(false)});
     }
+    {
+      auto empty_tombstone = Tuple::Empty();
+      ASSERT_FALSE(ReconstructTuple(schema.get(), empty_tombstone, base_meta, {}).has_value());
+      auto tuple = ReconstructTuple(schema.get(), empty_tombstone, base_meta, {undo_log_1});
+      ASSERT_TRUE(tuple.has_value());
+      VerifyTuple(schema.get(), *tuple, {Int(1), Double(2), Bool(false)});
+    }
   }
   {
     fmt::println(stderr, "C: reconstruct 4 records, one of them is empty, one of them is full change");

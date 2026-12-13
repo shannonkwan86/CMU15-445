@@ -11,7 +11,10 @@
 //===----------------------------------------------------------------------===//
 
 #include <memory>
+#include "common/exception.h"
 #include "common/macros.h"
+#include "concurrency/transaction.h"
+#include "execution/execution_common.h"
 #include "type/value_factory.h"
 
 #include "execution/executors/update_executor.h"
@@ -56,42 +59,106 @@ auto UpdateExecutor::Next(std::vector<bustub::Tuple> *tuple_batch, std::vector<b
     return false;
   }
 
+  auto *txn = exec_ctx_->GetTransaction();
+  auto *txn_mgr = exec_ctx_->GetTransactionManager();
   auto indexes = exec_ctx_->GetCatalog()->GetTableIndexes(table_info_->name_);
-  int32_t updated_count = 0;
-  std::vector<Tuple> child_tuples{};
-  std::vector<RID> child_rids{};
 
+  // 1. Pipeline breaker：先把子执行器的输出全部缓冲到本地，再逐条写回
+  //    否则边扫边改会让同一条语句反复命中自己刚写过的行（Halloween Problem）
+  std::vector<Tuple> buffered_tuples;
+  std::vector<RID> buffered_rids;
+  std::vector<Tuple> child_tuples;
+  std::vector<RID> child_rids;
   while (child_executor_->Next(&child_tuples, &child_rids, batch_size)) {
-    for (size_t i = 0; i < child_tuples.size(); ++i) {
-      const auto &old_tuple = child_tuples[i];
-      const auto &old_rid = child_rids[i];
+    buffered_tuples.insert(buffered_tuples.end(), child_tuples.begin(), child_tuples.end());
+    buffered_rids.insert(buffered_rids.end(), child_rids.begin(), child_rids.end());
+  }
 
-      // 1. 先逻辑删除旧行（设置 is_deleted_ = true）
-      table_info_->table_->UpdateTupleMeta(TupleMeta{0, true}, old_rid);
+  // 2. 先算好所有待更新行的新 Tuple，并检查是否有主键列发生变化
+  std::shared_ptr<IndexInfo> pk_index;
+  for (const auto &index_info : indexes) {
+    if (index_info->is_primary_key_) {
+      pk_index = index_info;
+      break;
+    }
+  }
 
-      // 2. 按目标表达式逐列求值，构造更新后的新 Tuple
-      std::vector<Value> new_values;
-      new_values.reserve(plan_->target_expressions_.size());
-      for (const auto &expr : plan_->target_expressions_) {
-        new_values.push_back(expr->Evaluate(&old_tuple, child_executor_->GetOutputSchema()));
+  std::vector<Tuple> new_tuples;
+  new_tuples.reserve(buffered_tuples.size());
+  bool pk_updated = false;
+  for (const auto &old_tuple : buffered_tuples) {
+    std::vector<Value> new_values;
+    new_values.reserve(plan_->target_expressions_.size());
+    for (const auto &expr : plan_->target_expressions_) {
+      new_values.push_back(expr->Evaluate(&old_tuple, child_executor_->GetOutputSchema()));
+    }
+    Tuple new_tuple{new_values, &table_info_->schema_};
+
+    if (pk_index != nullptr && !pk_updated) {
+      for (const auto col_idx : pk_index->index_->GetKeyAttrs()) {
+        if (!old_tuple.GetValue(&table_info_->schema_, col_idx)
+                 .CompareExactlyEquals(new_tuple.GetValue(&table_info_->schema_, col_idx))) {
+          pk_updated = true;
+          break;
+        }
       }
-      Tuple new_tuple{new_values, &table_info_->schema_};
+    }
+    new_tuples.push_back(std::move(new_tuple));
+  }
 
-      // 3. 将新 Tuple 插入堆表，拿到新分配的 RID
-      auto new_rid = table_info_->table_->InsertTuple(TupleMeta{0, false}, new_tuple);
-      if (!new_rid.has_value()) {
-        continue;
+  int32_t updated_count = 0;
+  if (!pk_updated) {
+    // 3a. 主键未变（或无主键索引）：直接原地 MVCC 修改，不动主键索引
+    for (size_t i = 0; i < buffered_tuples.size(); ++i) {
+      const auto &old_tuple = buffered_tuples[i];
+      const auto &new_tuple = new_tuples[i];
+      const auto &rid = buffered_rids[i];
+
+      if (!Modify(txn_mgr, txn, table_info_, rid, new_tuple)) {
+        txn->SetTainted();
+        throw ExecutionException("write-write conflict detected in update");
       }
 
-      // 4. 同步更新表上的所有索引：先删旧键，再插新键
       for (const auto &index_info : indexes) {
+        if (index_info->is_primary_key_) {
+          continue;
+        }
         auto old_key =
             old_tuple.KeyFromTuple(table_info_->schema_, index_info->key_schema_, index_info->index_->GetKeyAttrs());
-        index_info->index_->DeleteEntry(old_key, old_rid, exec_ctx_->GetTransaction());
+        index_info->index_->DeleteEntry(old_key, rid, txn);
 
         auto new_key =
             new_tuple.KeyFromTuple(table_info_->schema_, index_info->key_schema_, index_info->index_->GetKeyAttrs());
-        index_info->index_->InsertEntry(new_key, *new_rid, exec_ctx_->GetTransaction());
+        index_info->index_->InsertEntry(new_key, rid, txn);
+      }
+      ++updated_count;
+    }
+  } else {
+    // 3b. 主键发生变化：两阶段执行——先批量逻辑删除所有旧行，再批量按新主键插回
+    for (size_t i = 0; i < buffered_tuples.size(); ++i) {
+      const auto &old_tuple = buffered_tuples[i];
+      const auto &rid = buffered_rids[i];
+
+      if (!Modify(txn_mgr, txn, table_info_, rid, std::nullopt)) {
+        txn->SetTainted();
+        throw ExecutionException("write-write conflict detected in primary key update delete phase");
+      }
+
+      for (const auto &index_info : indexes) {
+        if (index_info->is_primary_key_) {
+          continue;
+        }
+        auto old_key =
+            old_tuple.KeyFromTuple(table_info_->schema_, index_info->key_schema_, index_info->index_->GetKeyAttrs());
+        index_info->index_->DeleteEntry(old_key, rid, txn);
+      }
+    }
+
+    for (const auto &new_tuple : new_tuples) {
+      auto new_rid = InsertTupleWithIndex(txn_mgr, txn, table_info_, indexes, new_tuple);
+      if (!new_rid.has_value()) {
+        txn->SetTainted();
+        throw ExecutionException("primary key conflict detected in update insert phase");
       }
       ++updated_count;
     }

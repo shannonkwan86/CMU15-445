@@ -66,6 +66,11 @@ auto Optimizer::OptimizeNLJAsIndexJoin(const AbstractPlanNodeRef &plan) -> Abstr
             left_expr != nullptr) {
           if (const auto *right_expr = dynamic_cast<const ColumnValueExpression *>(expr->children_[1].get());
               right_expr != nullptr) {
+            // Point lookup serializes the outer value using the inner index's key schema.
+            if (left_expr->GetReturnType().GetType() != right_expr->GetReturnType().GetType()) {
+              return optimized_plan;
+            }
+
             // Ensure both exprs have tuple_id == 0
             auto left_expr_tuple_0 =
                 std::make_shared<ColumnValueExpression>(0, left_expr->GetColIdx(), left_expr->GetReturnType());

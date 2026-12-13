@@ -12,6 +12,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <numeric>
+#include <random>
+#include <set>
 
 #include "buffer/buffer_pool_manager.h"
 #include "gtest/gtest.h"
@@ -192,5 +195,57 @@ TEST(BPlusTreeTests, DISABLED_SequentialEdgeMixTest) {  // NOLINT
   }
 
   delete bpm;
+}
+TEST(BPlusTreeTests, DeleteAndReinsertWithTwoChildInternalPages) {
+  auto key_schema = ParseCreateStatement("a bigint");
+  GenericComparator<8> comparator(key_schema.get());
+  DiskManagerUnlimitedMemory disk_manager;
+  BufferPoolManager bpm(50, &disk_manager);
+  BPlusTree<GenericKey<8>, RID, GenericComparator<8>> tree("foo_pk", bpm.NewPage(), &bpm, comparator, 2, 2);
+
+  std::vector<int> keys(48);
+  std::iota(keys.begin(), keys.end(), 1);
+  std::mt19937 random(15445);
+  std::shuffle(keys.begin(), keys.end(), random);
+  std::set<int> expected;
+  GenericKey<8> index_key;
+  for (const auto key : keys) {
+    index_key.SetFromInteger(key);
+    ASSERT_TRUE(tree.Insert(index_key, RID(0, key)));
+    expected.insert(key);
+  }
+
+  auto check_iterator = [&] {
+    auto iter = tree.Begin();
+    const auto end = tree.End();
+    for (const auto key : expected) {
+      ASSERT_NE(iter, end);
+      EXPECT_EQ((*iter).second.GetSlotNum(), key);
+      ++iter;
+    }
+    EXPECT_EQ(iter, end);
+    ++iter;
+    EXPECT_EQ(iter, end);
+  };
+
+  std::shuffle(keys.begin(), keys.end(), random);
+  for (const auto key : keys) {
+    index_key.SetFromInteger(key);
+    tree.Remove(index_key);
+    expected.erase(key);
+    check_iterator();
+    if (key % 3 == 0) {
+      ASSERT_TRUE(tree.Insert(index_key, RID(0, key)));
+      expected.insert(key);
+      check_iterator();
+    }
+  }
+
+  for (const auto key : expected) {
+    index_key.SetFromInteger(key);
+    tree.Remove(index_key);
+  }
+  EXPECT_TRUE(tree.IsEmpty());
+  EXPECT_EQ(tree.Begin(), tree.End());
 }
 }  // namespace bustub

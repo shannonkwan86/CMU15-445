@@ -250,3 +250,39 @@ select * from t1 where v3 = 445;
 ----
 6 0 445 
 8 10 445 
+
+# A NULL key sorts before all non-NULL integer keys in the index.
+statement ok
+create table indexed_nulls(a int);
+
+statement ok
+insert into indexed_nulls values (1), (NULL), (2);
+
+statement ok
+create index idx_nulls on indexed_nulls(a);
+
+query +ensure:index_scan
+select a from indexed_nulls order by a;
+----
+integer_null
+1
+2
+
+query +ensure:index_scan
+select a from indexed_nulls order by a asc nulls first;
+----
+integer_null
+1
+2
+
+query +ensure:seq_scan
+select a from indexed_nulls order by a asc nulls last;
+----
+1
+2
+integer_null
+
+query +ensure:index_scan
+select a from indexed_nulls where a = 2;
+----
+2

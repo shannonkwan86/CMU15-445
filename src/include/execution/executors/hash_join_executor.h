@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -49,7 +50,11 @@ struct hash<bustub::HashJoinKey> {
     size_t curr_hash = 0;
     for (const auto &key : join_key.keys_) {
       if (!key.IsNull()) {
-        curr_hash = bustub::HashUtil::CombineHashes(curr_hash, bustub::HashUtil::HashValue(&key));
+        const double zero = 0.0;
+        const auto value_hash = key.GetTypeId() == bustub::TypeId::DECIMAL && key.GetAs<double>() == zero
+                                    ? bustub::HashUtil::Hash(&zero)
+                                    : bustub::HashUtil::HashValue(&key);
+        curr_hash = bustub::HashUtil::CombineHashes(curr_hash, value_hash);
       }
     }
     return curr_hash;
@@ -67,6 +72,8 @@ class HashJoinExecutor : public AbstractExecutor {
   HashJoinExecutor(ExecutorContext *exec_ctx, const HashJoinPlanNode *plan,
                    std::unique_ptr<AbstractExecutor> &&left_child, std::unique_ptr<AbstractExecutor> &&right_child);
 
+  ~HashJoinExecutor() override;
+
   void Init() override;
 
   auto Next(std::vector<bustub::Tuple> *tuple_batch, std::vector<bustub::RID> *rid_batch, size_t batch_size)
@@ -76,9 +83,26 @@ class HashJoinExecutor : public AbstractExecutor {
   auto GetOutputSchema() const -> const Schema & override { return plan_->OutputSchema(); };
 
  private:
+  static constexpr size_t PARTITION_COUNT = 32;
+  static constexpr uint32_t BUILD_PAGE_BUDGET = 4096;
+  struct Partition {
+    std::vector<page_id_t> pages_;
+    uint32_t tail_bytes_{0};
+  };
+  using Partitions = std::array<Partition, PARTITION_COUNT>;
+
   auto MakeJoinKey(const Tuple &tuple, const Schema &schema, const std::vector<AbstractExpressionRef> &exprs) const
       -> HashJoinKey;
   auto MakeJoinedTuple(const Tuple &left_tuple, const Tuple *right_tuple) const -> Tuple;
+
+  void PartitionInput(AbstractExecutor *child, const std::vector<AbstractExpressionRef> &exprs, bool keep_nulls,
+                      uint32_t page_budget, Partitions *partitions);
+  void AppendToPartition(const Tuple &tuple, uint32_t page_budget, Partition *partition);
+  void LoadPage(page_id_t page_id, std::vector<Tuple> *tuples) const;
+  void ClearPartition(Partition *partition);
+  void ClearPartitions();
+  auto LoadNextBuildPage() -> bool;
+  auto FindNextProbeMatch() -> bool;
 
   /** 待执行的 HashJoin 计划节点 */
   const HashJoinPlanNode *plan_;
@@ -86,17 +110,23 @@ class HashJoinExecutor : public AbstractExecutor {
   std::unique_ptr<AbstractExecutor> left_child_;
   std::unique_ptr<AbstractExecutor> right_child_;
 
-  /** 右表构建的内存哈希表 */
-  std::unordered_map<HashJoinKey, std::vector<Tuple>> ht_;
+  Partitions left_partitions_;
+  Partitions right_partitions_;
+  size_t partition_idx_{0};
+  size_t left_page_idx_{0};
+  size_t right_page_idx_{0};
 
-  /** 左表当前批次缓存与探测游标 */
+  /** 每次对一页左表数据建哈希表，以限制倾斜分区的内存用量。 */
+  std::unordered_map<HashJoinKey, std::vector<size_t>> ht_;
   std::vector<Tuple> left_tuples_;
-  std::vector<RID> left_rids_;
-  size_t left_idx_{0};
+  std::vector<bool> left_matched_;
+  size_t unmatched_idx_{0};
 
-  /** 当前左表行在哈希表中命中的右表行列表与遍历下标 */
-  const std::vector<Tuple> *matched_right_tuples_{nullptr};
-  size_t right_idx_{0};
+  /** 当前探测页，以及可跨输出批次继续遍历的匹配列表。 */
+  std::vector<Tuple> right_tuples_;
+  size_t right_tuple_idx_{0};
+  const std::vector<size_t> *matches_{nullptr};
+  size_t match_idx_{0};
 };
 
 }  // namespace bustub

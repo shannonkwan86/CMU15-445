@@ -307,3 +307,23 @@ select * from
 15 2 5 34
 50 8 0 34
 
+# Different types can compare equal, but the probe value must fit the index key schema.
+statement ok
+create table mixed_join_left(a double);
+
+statement ok
+create table mixed_join_right(a int);
+
+statement ok
+insert into mixed_join_left values (1.0), (1.5);
+
+statement ok
+insert into mixed_join_right values (1);
+
+statement ok
+create index idx_mixed_join on mixed_join_right(a);
+
+query I
+select count(*) from mixed_join_left l join mixed_join_right r on l.a = r.a;
+----
+1

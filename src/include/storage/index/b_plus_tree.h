@@ -213,11 +213,14 @@ class BPlusTree {
                   page_id_t *up_page) -> InsertResult;
 
   /**
-   * @brief 处理 cur 的下溢：与兄弟借一个条目，或者与之合并。parent 已持有写守卫。
+   * @brief 处理 cur 的下溢：向兄弟借条目，或者与之合并。parent 已持有写守卫。
    *
    * cur_guard 会被消费掉（合并时 cur 可能被清空）。
    */
-  void FixUnderflow(InternalPage *parent, WritePageGuard &&cur_guard);
+  void FixUnderflow(InternalPage *parent, WritePageGuard cur_guard);
+
+  /** @brief 从叶链和树中摘除只包含空叶子的分支。调用者持有表头和整条路径的写锁。 */
+  void PruneEmptyBranch(BPlusTreeHeaderPage *header, std::deque<WritePageGuard> path, WritePageGuard leaf_guard);
 
   /**
    * @brief 一次只读下探的产物。
